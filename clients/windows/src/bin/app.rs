@@ -950,19 +950,26 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
 
 #[cfg(windows)]
 mod win_host {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW,
         PostQuitMessage, RegisterClassW, RegisterWindowMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
         WM_DESTROY, WNDCLASSW,
     };
     use windows::core::PCWSTR;
 
     use super::{HOST_WINDOW_CLASS, REOPEN_WINDOW_MESSAGE, SINGLE_INSTANCE_MUTEX};
+
+    /// Registered Win32 message ID for `REOPEN_WINDOW_MESSAGE`, stored once on startup
+    /// so `host_wndproc` can intercept second-instance reopen signals.
+    static REOPEN_MSG: AtomicU32 = AtomicU32::new(0);
+    static REOPEN_SIGNALS: AtomicU32 = AtomicU32::new(0);
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -999,19 +1006,27 @@ mod win_host {
     pub fn signal_existing_instance() {
         let class = to_wide(HOST_WINDOW_CLASS);
         let msg_name = to_wide(REOPEN_WINDOW_MESSAGE);
-        // SAFETY: null-terminated UTF-16 strings; FindWindowW/PostMessageW are safe with valid pointers.
+        // SAFETY: null-terminated UTF-16 strings; FindWindowExW(Some(HWND_MESSAGE), ...)
+        // searches message-only windows (FindWindowW skips HWND_MESSAGE windows).
         unsafe {
             let msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
             if msg == 0 {
                 return;
             }
-            if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
+            if let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, PCWSTR(class.as_ptr()), PCWSTR::null()) {
                 let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
             }
         }
     }
 
     extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let reopen_msg = REOPEN_MSG.load(Ordering::Relaxed);
+        if reopen_msg != 0 && msg == reopen_msg {
+            REOPEN_SIGNALS.fetch_add(1, Ordering::Relaxed);
+            // Wave-3 integration dispatches this signal to focus/open the Command Box
+            // (or Onboarding window when not yet onboarded).
+            return LRESULT(0);
+        }
         match msg {
             WM_DESTROY => {
                 // SAFETY: terminates this thread's message loop.
@@ -1029,7 +1044,11 @@ mod win_host {
         // SAFETY: registers our message-only host window and pumps Win32 messages.
         unsafe {
             let instance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
-            let _reopen_msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
+            let reopen_msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
+            if reopen_msg == 0 {
+                return Err("RegisterWindowMessageW failed".into());
+            }
+            REOPEN_MSG.store(reopen_msg, Ordering::Relaxed);
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(host_wndproc),
                 hInstance: instance.into(),
@@ -1070,7 +1089,9 @@ fn main() {
     let cmd = match parse_args(&args) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("Freefall: {e}");
+            let mut err = std::io::stderr();
+            let _ = writeln!(err, "Freefall: {e}");
+            let _ = err.flush();
             std::process::exit(2);
         }
     };
@@ -1079,6 +1100,8 @@ fn main() {
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     let code = execute(cmd, &mut runtime, &exe, default_state_dir(), &mut out, &mut err);
+    let _ = out.flush();
+    let _ = err.flush();
     std::process::exit(code);
 }
 

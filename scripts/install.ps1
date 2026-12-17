@@ -38,8 +38,16 @@ function Assert-ValidRepo([string] $Value) {
   }
 }
 
+function Resolve-WindowsArch([string] $OverrideArch, [string] $Wow64Arch, [string] $ProcArch) {
+  if ($OverrideArch) { return $OverrideArch }
+  if ($Wow64Arch) { return $Wow64Arch }
+  return $ProcArch
+}
+
 function Assert-WindowsX64 {
-  $arch = if ($env:FREEFALL_ARCH) { $env:FREEFALL_ARCH } else { $env:PROCESSOR_ARCHITECTURE }
+  # Priority: explicit test override -> PROCESSOR_ARCHITEW6432 (32-bit WOW64 PowerShell
+  # running on 64-bit Windows) -> native PROCESSOR_ARCHITECTURE.
+  $arch = Resolve-WindowsArch -OverrideArch $env:FREEFALL_ARCH -Wow64Arch $env:PROCESSOR_ARCHITEW6432 -ProcArch $env:PROCESSOR_ARCHITECTURE
   if ($arch -and ($arch.ToUpperInvariant() -notin @("AMD64", "X64"))) {
     throw "the Windows MSI is for x64 (AMD64); this machine is $arch"
   }

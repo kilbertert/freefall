@@ -160,6 +160,37 @@ def test_sha256sums_parser_fails_closed_on_missing_or_bad_entries(sums_text, err
         _parse_sums_like_ps1(sums_text)
 
 
+def test_windows_arch_check_precedence_handles_wow64_and_arm64():
+    """Verify FREEFALL_ARCH -> PROCESSOR_ARCHITEW6432 (WOW64) -> PROCESSOR_ARCHITECTURE."""
+    body = TEXT.split("function Resolve-WindowsArch", 1)[1].split("function Assert-SafeScheme", 1)[0]
+    i_override = body.index("$OverrideArch")
+    i_wow64 = body.index("$Wow64Arch")
+    i_proc = body.index("$ProcArch")
+    assert i_override < i_wow64 < i_proc
+    assert (
+        "-OverrideArch $env:FREEFALL_ARCH -Wow64Arch $env:PROCESSOR_ARCHITEW6432 -ProcArch $env:PROCESSOR_ARCHITECTURE"
+        in body
+    )
+    assert '@("AMD64", "X64")' in body
+
+    def resolve_and_check(override: str, wow64: str, proc: str) -> bool:
+        arch = override or wow64 or proc
+        return not arch or arch.upper() in ("AMD64", "X64")
+
+    # Native 64-bit PowerShell on x64 Windows
+    assert resolve_and_check("", "", "AMD64") is True
+    # 32-bit PowerShell (WOW64) on 64-bit x64 Windows: PROCESSOR_ARCHITECTURE is x86
+    assert resolve_and_check("", "AMD64", "x86") is True
+    # Native 32-bit x86 Windows
+    assert resolve_and_check("", "", "x86") is False
+    # Native ARM64 Windows and x86-emulated WOW64 on ARM64 Windows
+    assert resolve_and_check("", "", "ARM64") is False
+    assert resolve_and_check("", "ARM64", "x86") is False
+    # Explicit FREEFALL_ARCH test override takes precedence
+    assert resolve_and_check("AMD64", "ARM64", "x86") is True
+    assert resolve_and_check("ARM64", "AMD64", "AMD64") is False
+
+
 # --- Live PowerShell execution tests (run on Windows CI / hosts with pwsh) ---
 
 
@@ -261,6 +292,49 @@ def test_ps1_refuses_bad_or_missing_hash_and_never_runs_msiexec(tmp_path, case):
     assert want_err in combined and "nothing was installed" in combined
     assert not (tmp_path / "msiexec_called.txt").exists()
     assert list((tmp_path / "worktmp").iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32" and not shutil.which("pwsh"), reason="needs PowerShell")
+def test_ps1_allows_wow64_32bit_powershell_on_x64_windows(tmp_path):
+    """Under 32-bit PowerShell (WOW64) on x64 Windows, PROCESSOR_ARCHITECTURE is
+    x86 while PROCESSOR_ARCHITEW6432 is AMD64; install.ps1 must allow it."""
+    release = tmp_path / "release"
+    release.mkdir()
+    msi = release / MSI_NAME
+    msi.write_bytes(b"fake-msi-wow64")
+    digest = _sha256(msi.read_bytes())
+    (release / SUMS_NAME).write_text(f"{digest}  {MSI_NAME}\n", encoding="utf-8")
+
+    r = _run_ps1(
+        tmp_path,
+        ["-DryRun", "-ReleaseUrl", f"'{release.as_uri()}'"],
+        env_extra={"FREEFALL_ARCH": "", "PROCESSOR_ARCHITECTURE": "x86", "PROCESSOR_ARCHITEW6432": "AMD64"},
+        mock_msiexec=True,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"Checksum OK ({MSI_NAME})" in r.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32" and not shutil.which("pwsh"), reason="needs PowerShell")
+@pytest.mark.parametrize(
+    ("env_extra", "expected_arch"),
+    [
+        ({"FREEFALL_ARCH": "", "PROCESSOR_ARCHITECTURE": "ARM64", "PROCESSOR_ARCHITEW6432": ""}, "ARM64"),
+        ({"FREEFALL_ARCH": "", "PROCESSOR_ARCHITECTURE": "x86", "PROCESSOR_ARCHITEW6432": "ARM64"}, "ARM64"),
+        ({"FREEFALL_ARCH": "", "PROCESSOR_ARCHITECTURE": "x86", "PROCESSOR_ARCHITEW6432": ""}, "x86"),
+    ],
+)
+def test_ps1_refuses_arm64_and_32bit_architectures(tmp_path, env_extra, expected_arch):
+    r = _run_ps1(
+        tmp_path,
+        ["-DryRun", "-ReleaseUrl", f"'{tmp_path.as_uri()}'"],
+        env_extra=env_extra,
+        mock_msiexec=True,
+    )
+    assert r.returncode != 0
+    combined = r.stdout + r.stderr
+    assert "x64 (AMD64)" in combined and expected_arch in combined
+    assert not (tmp_path / "msiexec_called.txt").exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32" and not shutil.which("pwsh"), reason="needs PowerShell")
