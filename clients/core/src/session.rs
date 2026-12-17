@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, FrameHold};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -65,6 +65,8 @@ pub trait SessionObserver {
     fn on_live_activity(&mut self, _activity: &LiveActivity) {}
     fn on_voice_out(&mut self, _ts: f64, _seq: u32, _pcm16le: &[u8]) {}
     fn on_error(&mut self, _error: &ErrorEvent) {}
+    /// A frame hold started or changed (`Some`), or frames flow again (`None`).
+    fn on_frames_held(&mut self, _hold: Option<&FrameHold>) {}
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +163,9 @@ pub type PositionedUserMonitor = Box<dyn FnMut() -> Vec<(UserEvent, Option<Point
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
+/// `open` and `copy` in guide mode (the Swift `OpenTarget` refusal).
+pub const GUIDE_REFUSAL: &str = "guide_mode: Guide never acts; point, circle or say instead";
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -231,6 +236,8 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// The frame hold in force and when it began (session clock).
+    frame_hold: Option<(FrameHold, f64)>,
 }
 
 impl<T: Transport> Client<T> {
@@ -267,6 +274,7 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            frame_hold: None,
         }
     }
 
@@ -545,6 +553,14 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
+        // Fail closed before any pixel is read: a focused password field (or
+        // one that cannot be verified) holds the frame.
+        let hold = self.b.capture.hold(display, &plan);
+        let held = hold.is_some();
+        self.note_hold(hold)?;
+        if held {
+            return Ok(false);
+        }
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -854,6 +870,9 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        // Every command, whatever it is, ends the one-shot state of the one
+        // before it (a verified select-all serves only the next line).
+        self.b.input.begin_command();
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
@@ -862,6 +881,9 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
+        if self.cfg.mode == Mode::Guide && matches!(line, Line::Open { .. } | Line::Copy { .. }) {
+            return Err(GUIDE_REFUSAL.into());
+        }
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         if line.is_element() {
             return self.run_element(c, &line);
@@ -875,7 +897,17 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target);
+            // The backend resolves and launches (or plans, in dry-run); the
+            // default one keeps a Private session on its own app.
+            let private = match &self.cfg.scope {
+                CaptureScope::Private { name, .. } => Some(name.as_str()),
+                CaptureScope::FullScreen { .. } => None,
+            };
+            return self.b.input.open(target, self.cfg.mode, private);
+        }
+        if let Line::Copy { .. } = &line {
+            let image = c.image.as_ref().ok_or("bad_command: copy came without a picture")?;
+            return self.b.input.copy(image, self.cfg.mode);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
@@ -976,20 +1008,45 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
-        let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-        if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
-        {
-            return Err("off_target_app".into());
+    /// Record this cycle's hold decision. A hold that starts, changes reason
+    /// or ends is logged locally, told to the observer and, when the input
+    /// backend knows the pointer, sent as `client.state` right away so the
+    /// brain waits instead of reading a stale frame.
+    fn note_hold(&mut self, hold: Option<FrameHold>) -> Result<(), String> {
+        let changed = match (&self.frame_hold, &hold) {
+            (None, None) => false,
+            (Some((old, _)), Some(new)) => old.reason != new.reason,
+            _ => true,
+        };
+        if !changed {
+            return Ok(());
         }
-        if self.cfg.mode == Mode::DryRun {
-            return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        match &hold {
+            Some(h) => self.log.push(format!("frame held: {}", h.reason)),
+            None => self.log.push("frames flow again".into()),
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let now = self.now();
+        self.frame_hold = hold.map(|h| (h, now));
+        if let Some(obs) = self.observer.as_mut() {
+            obs.on_frames_held(self.frame_hold.as_ref().map(|(h, _)| h));
+        }
+        if let Some(pointer) = self.b.input.pointer() {
+            let mut state = ClientState::new(self.b.input.held(), None, pointer);
+            state.drive_consent = (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent);
+            self.send_client_state(&state)?;
+        }
+        Ok(())
+    }
+
+    /// The frame hold in force: its `frames_held` reason and when it began.
+    pub fn frames_held(&self) -> Option<(&str, f64)> {
+        self.frame_hold.as_ref().map(|(h, since)| (h.reason.as_str(), *since))
+    }
+
+    /// Password fields the capture backend last saw, in global points (for
+    /// the drawing board's `draw_secure_field` check).
+    pub fn password_rects(&self) -> Vec<[f64; 4]> {
+        self.b.capture.password_rects()
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -1129,8 +1186,8 @@ impl<T: Transport> Client<T> {
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             ax_focus: None,
-            frames_held: None,
-            frames_held_since: None,
+            frames_held: self.frame_hold.as_ref().map(|(h, _)| h.reason.clone()),
+            frames_held_since: self.frame_hold.as_ref().map(|(_, since)| *since),
         };
         self.send(ev::CLIENT_STATE, &state)
     }
@@ -1141,6 +1198,12 @@ impl<T: Transport> Client<T> {
     /// bound target app is stripped before sending.
     pub fn send_client_state(&mut self, state: &ClientState) -> Result<(), String> {
         let mut wire = state.clone();
+        if wire.frames_held.is_none()
+            && let Some((h, since)) = &self.frame_hold
+        {
+            wire.frames_held = Some(h.reason.clone());
+            wire.frames_held_since = Some(*since);
+        }
         if let CaptureScope::Private { name, .. } = &self.cfg.scope
             && wire.frontmost_app.as_deref() != Some(name.as_str())
         {

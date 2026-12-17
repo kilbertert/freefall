@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::{AxAction, FrameHold, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -824,6 +824,122 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
         json!("bad_command: this client cannot open apps or folders yet")
     );
     assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn open_reaches_the_input_backend_with_the_private_app() {
+    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "mode": mode}]);
+    // Full screen: the backend gets the target and no Private app.
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    command(&mut brain, &mut c, open("https://example.com", "background"));
+    assert_eq!(
+        h.opened.borrow().last().unwrap(),
+        &(
+            "https://example.com".to_string(),
+            Mode::Background,
+            Some("FixtureApp".to_string())
+        ),
+        "the backend decides Private rules (a bound browser may open a link)"
+    );
+    // Dry-run goes to the backend too (it resolves without launching).
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let r = command(&mut brain, &mut c, open("Notepad", "dry-run"));
+    assert_eq!(r[0]["observed"]["via"], json!("dry-run"));
+    assert_eq!(
+        h.opened.borrow().as_slice(),
+        &[("Notepad".to_string(), Mode::DryRun, None)]
+    );
+}
+
+#[test]
+fn open_and_copy_are_refused_in_guide_before_any_backend() {
+    let (mut c, mut brain, h) = session(Mode::Guide, false);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "open \"Notepad\""},
+            {"cmd_id": "c2", "line": "copy 0 0 20 20", "image": {"png": "iVBORw0KGgo="}},
+        ]),
+    );
+    for res in &r {
+        assert_eq!(res["ok"], json!(false), "{res}");
+        assert!(res["error"].as_str().unwrap().starts_with("guide_mode"), "{res}");
+    }
+    assert!(h.opened.borrow().is_empty());
+    assert!(h.copied.borrow().is_empty());
+}
+
+#[test]
+fn copy_needs_its_picture_plans_in_dry_run_and_writes_in_acting_modes() {
+    let png = json!({"png": "iVBORw0KGgo=", "width": 20, "height": 20});
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "copy 0 0 20 20", "image": png},
+            {"cmd_id": "c2", "line": "copy 0 0 20 20"},
+        ]),
+    );
+    assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["copy"]}));
+    assert_eq!(r[1]["error"], json!("bad_command: copy came without a picture"));
+    assert!(h.copied.borrow().is_empty(), "dry-run writes no clipboard");
+
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "copy 0 0 20 20", "image": png}]),
+    );
+    assert_eq!(r[0]["observed"], json!({"via": "clipboard"}));
+    assert_eq!(
+        h.copied.borrow().as_slice(),
+        &[("iVBORw0KGgo=".to_string(), Mode::Background)]
+    );
+    assert!(h.posted.borrow().is_empty(), "copy posts no input events");
+}
+
+#[test]
+fn every_command_begins_on_the_input_backend() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "say \"a\""), cmd("c2", "bogus line"), cmd("c3", "click 1 1")]),
+    );
+    assert_eq!(*h.commands.borrow(), 3, "noop, rejected and acting lines all begin");
+}
+
+#[test]
+fn a_held_frame_sends_nothing_and_client_state_says_why() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    *h.pointer.borrow_mut() = Some(Point { x: 5.0, y: 6.0 });
+    *h.hold.borrow_mut() = Some(FrameHold {
+        reason: "passwordField".into(),
+        message: "Paused: password field focused".into(),
+    });
+    assert!(!c.capture_once().unwrap(), "held: no frame");
+    assert_eq!(*h.grabs.borrow(), 0, "not even grabbed");
+    let state = brain.expect("client.state");
+    assert_eq!(state["frames_held"], json!("passwordField"));
+    assert_eq!(state["pointer"], json!({"x": 5.0, "y": 6.0}));
+    let since = state["frames_held_since"].as_f64().unwrap();
+    assert_eq!(c.frames_held(), Some(("passwordField", since)));
+    // Still held: no repeat state, and the periodic state carries the hold.
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.idle(), "unchanged hold sends nothing new");
+    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, None).unwrap();
+    let state = brain.expect("client.state");
+    assert_eq!(state["frames_held"], json!("passwordField"));
+    assert_eq!(state["frames_held_since"], json!(since));
+    // Frames flow again: one state without the hold, then the frame.
+    *h.hold.borrow_mut() = None;
+    assert!(c.capture_once().unwrap());
+    let state = brain.expect("client.state");
+    assert_eq!(state.get("frames_held"), None, "{state}");
+    assert_eq!(brain.expect("media")["seq"], json!(1));
+    assert_eq!(c.frames_held(), None);
 }
 
 #[test]
