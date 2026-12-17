@@ -7,7 +7,11 @@
 use std::path::PathBuf;
 
 use freefall_protocol::brain::*;
-use freefall_protocol::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN};
+use freefall_protocol::media::{self, HEADER_BYTES, MediaFrame, MediaKind};
+use freefall_protocol::{
+    ALL_CAPABILITIES, BRAIN_TO_CLIENT, BrainEvent, CAPABILITIES, CLIENT_TO_BRAIN, Capabilities,
+    DESKTOP_BASE_CAPABILITIES,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -71,6 +75,9 @@ fn full(spec: &Value, schema: &Value) -> Value {
             .unwrap()
             .to_string(),
         _ if s.get("properties").is_some() => "object".into(),
+        _ if s.get("oneOf").and_then(Value::as_array).is_some() => {
+            return full(spec, &s["oneOf"].as_array().unwrap()[0]);
+        }
         other => panic!("no type in {s} ({other})"),
     };
     match ty.as_str() {
@@ -187,12 +194,96 @@ fn client_payloads_round_trip_with_every_field() {
 #[test]
 fn brain_payloads_round_trip_with_every_field() {
     let s = spec();
+    check::<freefall_protocol::SessionCreated>(&s, "SessionCreated");
+    check::<freefall_protocol::LabelUpdated>(&s, "LabelUpdated");
+    check::<freefall_protocol::Commands>(&s, "Commands");
+    check::<freefall_protocol::WireCommand>(&s, "WireCommand");
     check::<SafetyEvent>(&s, "SafetyEvent");
-    check::<ClockReport>(&s, "ClockReport");
+    check::<freefall_protocol::ConfirmRequest>(&s, "ConfirmRequest");
     check::<InkDraw>(&s, "InkDraw");
+    check::<freefall_protocol::Say>(&s, "Say");
+    check::<freefall_protocol::TaskUpdated>(&s, "TaskUpdated");
+    check::<ClockReport>(&s, "ClockReport");
+    check::<freefall_protocol::ErrorEvent>(&s, "Error");
     check::<LiveState>(&s, "LiveState");
     check::<LiveTranscript>(&s, "LiveTranscript");
     check::<LiveActivity>(&s, "LiveActivity");
+    check::<freefall_protocol::AxQuery>(&s, "AXQuery");
+}
+
+#[test]
+fn every_brain_example_parses_into_its_typed_variant() {
+    let s = spec();
+    let mut seen = Vec::new();
+    for (def, d) in s["$defs"].as_object().unwrap() {
+        if d["x-direction"] != "brain-to-client" {
+            continue;
+        }
+        for name in d["x-events"].as_array().into_iter().flatten() {
+            let name = name.as_str().unwrap();
+            seen.push(name.to_string());
+            let examples = d["examples"].as_array().unwrap();
+            assert!(!examples.is_empty(), "{def} has no example");
+            for ex in examples {
+                let env = json!({"type": name, "id": "evt_1", "session": "s_1", "ts": 1.0, "data": ex});
+                let parsed = BrainEvent::parse(&env.to_string()).unwrap_or_else(|e| panic!("{def} as {name}: {e}"));
+                assert_eq!(parsed.kind(), name);
+            }
+            let obj = full(&s, d);
+            let env = json!({"type": name, "id": "evt_2", "session": "s_1", "ts": 2.0, "data": obj});
+            let parsed =
+                BrainEvent::parse(&env.to_string()).unwrap_or_else(|e| panic!("{def} as {name} full {obj}: {e}"));
+            assert_eq!(parsed.kind(), name);
+        }
+    }
+    seen.sort();
+    let mut all: Vec<String> = BRAIN_TO_CLIENT.iter().map(|e| e.to_string()).collect();
+    all.sort();
+    assert_eq!(seen, all);
+}
+
+#[test]
+fn media_kinds_header_and_capabilities_match_spec() {
+    let s = spec();
+    assert_eq!(s["x-media"]["header_bytes"], json!(HEADER_BYTES));
+    assert_eq!(s["x-media"]["header_struct"], json!(">BdI"));
+    let kinds = s["x-media"]["kinds"].as_object().unwrap();
+    for kind in [MediaKind::ScreenFrame, MediaKind::AudioIn, MediaKind::VoiceOut] {
+        let key = kind.as_byte().to_string();
+        assert_eq!(kinds[&key]["name"], json!(kind.wire_name()));
+        let frame = MediaFrame::new(kind, 1.5, 99, vec![1, 2, 3, 4]);
+        let wire = frame.encode();
+        assert_eq!(wire.len(), HEADER_BYTES + 4);
+        assert_eq!(media::decode(&wire).unwrap(), (kind, 1.5, 99, &[1u8, 2, 3, 4][..]));
+        assert_eq!(MediaFrame::decode(&wire).unwrap(), frame);
+    }
+
+    let spec_caps: Vec<&str> = s["x-capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(spec_caps, ALL_CAPABILITIES);
+    for c in CAPABILITIES.iter().chain(DESKTOP_BASE_CAPABILITIES.iter()) {
+        assert!(spec_caps.contains(c), "missing {c}");
+    }
+    assert_eq!(
+        Capabilities::desktop(true, true, false, true).to_wire(),
+        ALL_CAPABILITIES
+    );
+}
+
+#[test]
+fn input_audio_end_accepts_empty_and_optional_pointer() {
+    let empty = ClientEvent::decode("input.audio.end", json!({})).unwrap();
+    assert_eq!(empty, ClientEvent::InputAudioEnd(InputAudioEnd::empty()));
+    let with_ptr = ClientEvent::decode("input.audio.end", json!({"pointer": {"x": 120.0, "y": 240.0}})).unwrap();
+    assert_eq!(
+        with_ptr,
+        ClientEvent::InputAudioEnd(InputAudioEnd::at_pointer(120.0, 240.0))
+    );
+    assert!(ClientEvent::decode("input.audio.end", json!({"bogus": 1})).is_err());
 }
 
 #[test]

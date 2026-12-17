@@ -21,4 +21,4 @@ pub mod safety;
 pub mod session;
 pub mod transport;
 
-pub use session::{Client, ClientConfig};
+pub use session::{Client, ClientConfig, ConfirmDecision, ConfirmHandler, SessionObserver};
