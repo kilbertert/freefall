@@ -12,11 +12,13 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
+use crate::background::ClickWindowInput;
 use crate::winlist::{self, RawWindow};
 
 struct Process(HANDLE);
@@ -201,6 +203,65 @@ fn raw_window(h: HWND) -> RawWindow {
 /// Visible top-level windows with their app instance, topmost first.
 pub fn windows() -> Vec<(isize, WindowInfo)> {
     winlist::window_infos(&raw_windows(), &start_time)
+}
+
+/// Layered-window alpha (`0` = invisible, skipped by `click_stack`).
+pub fn window_alpha(h: HWND) -> u8 {
+    // SAFETY: read-only style and layered attribute queries.
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_LAYERED.0) != 0 {
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+            {
+                return alpha;
+            }
+        }
+    }
+    255
+}
+
+/// Top-level windows in front-to-back z-order for Drive + Private `click_stack`.
+pub fn click_windows() -> Vec<ClickWindowInput> {
+    let raws = raw_windows();
+    let start = memo_start_time();
+    let names = std::cell::RefCell::new(std::collections::HashMap::<u32, Option<String>>::new());
+    let owner_label = |pid: u32| -> Option<String> {
+        names
+            .borrow_mut()
+            .entry(pid)
+            .or_insert_with(|| {
+                image_path(pid).map(|p| {
+                    let base = p.rsplit(['\\', '/']).next().unwrap_or(&p);
+                    if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+                        base[..base.len() - 4].to_string()
+                    } else {
+                        base.to_string()
+                    }
+                })
+            })
+            .clone()
+    };
+    raws.iter()
+        .map(|w| {
+            let (pid, _) = winlist::owner(w);
+            let rect = w.rect();
+            let live = w.visible && !w.cloaked && !w.iconic && rect[2] > 0.0 && rect[3] > 0.0;
+            ClickWindowInput {
+                hwnd: w.hwnd,
+                pid,
+                start_time: live.then(|| start(pid)).flatten(),
+                rect,
+                visible: w.visible,
+                cloaked: w.cloaked,
+                iconic: w.iconic,
+                alpha: if live { window_alpha(hwnd(w.hwnd)) } else { 255 },
+                owner_name: if live { owner_label(pid) } else { None },
+            }
+        })
+        .collect()
 }
 
 /// The real process probe for the frame guard.

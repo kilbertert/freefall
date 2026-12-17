@@ -16,6 +16,9 @@ pub mod owner;
 pub mod plan;
 pub mod privacy;
 pub use freefall_protocol as protocol;
+/// `Input::open` / `Input::copy` return `observed` values: clients name the
+/// type (and build them with `json!`) through this re-export.
+pub use serde_json;
 pub mod runner;
 pub mod safety;
 pub mod session;
