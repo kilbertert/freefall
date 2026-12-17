@@ -1,5 +1,5 @@
-//! Native Windows UI engine, Canopy design tokens, Popover Command Box,
-//! and Disclosure modal.
+//! Native Windows UI engine, Canopy design tokens, and every desktop view:
+//! Popover Command Box, Disclosure modal, Onboarding, Settings, and History.
 //!
 //! All layout, drawing, hit-testing, and PNG export logic is OS-neutral so
 //! every screen is verified and screenshot-tested on Linux CI and blitted at
@@ -7,6 +7,9 @@
 
 pub mod canvas;
 pub mod disclosure;
+pub mod history;
+pub mod onboarding;
 pub mod popover;
+pub mod settings;
 pub mod theme;
 pub mod widgets;
