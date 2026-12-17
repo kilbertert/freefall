@@ -6,6 +6,7 @@
 pub mod brain;
 pub mod media;
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -904,48 +905,59 @@ impl RoutinesSet {
         RoutinesSet { routines: Vec::new() }
     }
 
-    /// Validate routine counts and required step fields against the protocol schema.
+    /// Validate routine counts, normalized name uniqueness, and schema string/step bounds.
     pub fn validate(&self) -> Result<(), String> {
+        fn check_text(s: &str, max: usize, what: &str) -> Result<(), String> {
+            let len = s.chars().count();
+            if len == 0 || len > max || s.trim().is_empty() || s.chars().any(char::is_control) {
+                return Err(format!("{what} must be 1..={max} non-blank printable characters"));
+            }
+            Ok(())
+        }
+        fn check_role_label(step: &RoutineStep) -> Result<(), String> {
+            let role = step.role.as_deref().ok_or("routine step needs role")?;
+            let label = step.label.as_deref().ok_or("routine step needs label")?;
+            check_text(role, 64, "routine step role")?;
+            check_text(label, 200, "routine step label")
+        }
+
         if self.routines.len() > MAX_ROUTINES {
             return Err(format!("too many routines (max {MAX_ROUTINES})"));
         }
+        let mut seen_names = HashSet::with_capacity(self.routines.len());
         for r in &self.routines {
-            let name_len = r.name.chars().count();
-            if name_len == 0 || name_len > 80 {
-                return Err("routine name must be 1..=80 characters".into());
+            check_text(&r.name, 80, "routine name")?;
+            let norm = r.name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            if !seen_names.insert(norm) {
+                return Err(format!("duplicate routine name {:?}", r.name));
             }
-            let req_len = r.plan.request.chars().count();
-            if req_len == 0 || req_len > 512 {
-                return Err("routine request must be 1..=512 characters".into());
-            }
-            let target_len = r.plan.target.chars().count();
-            if target_len == 0 || target_len > 256 {
-                return Err("routine target must be 1..=256 characters".into());
-            }
+            check_text(&r.plan.request, 512, "routine request")?;
+            check_text(&r.plan.target, 256, "routine target")?;
             if r.plan.steps.is_empty() || r.plan.steps.len() > MAX_ROUTINE_STEPS {
                 return Err(format!("routine steps must be 1..={MAX_ROUTINE_STEPS}"));
             }
             for step in &r.plan.steps {
                 match step.action {
                     RoutineAction::Plan => {
-                        if step.word.is_some() || step.role.is_some() != step.label.is_some() {
-                            return Err("invalid plan routine step".into());
+                        if step.word.is_some() {
+                            return Err("plan routine step cannot take a word index".into());
+                        }
+                        match (&step.role, &step.label) {
+                            (None, None) => {}
+                            (Some(_), Some(_)) => check_role_label(step)?,
+                            _ => return Err("plan routine step must provide both role and label or neither".into()),
                         }
                     }
                     RoutineAction::Press | RoutineAction::Focus => {
-                        if step.role.as_deref().is_none_or(str::is_empty)
-                            || step.label.as_deref().is_none_or(str::is_empty)
-                            || step.word.is_some()
-                        {
-                            return Err("press/focus routine step needs role and label".into());
+                        if step.word.is_some() {
+                            return Err("press/focus routine step cannot take a word index".into());
                         }
+                        check_role_label(step)?;
                     }
                     RoutineAction::Type => {
-                        if step.role.as_deref().is_none_or(str::is_empty)
-                            || step.label.as_deref().is_none_or(str::is_empty)
-                            || !step.word.is_some_and(|w| (1..=512).contains(&w))
-                        {
-                            return Err("type routine step needs role, label and word (1..=512)".into());
+                        check_role_label(step)?;
+                        if !step.word.is_some_and(|w| (1..=512).contains(&w)) {
+                            return Err("type routine step needs word (1..=512)".into());
                         }
                     }
                 }
@@ -1579,5 +1591,121 @@ mod tests {
                 .unwrap();
         assert_eq!(single_note.notes, Some(vec!["one".into()]));
         assert!(single_note.started_by_user());
+    }
+
+    #[test]
+    fn routines_validation_enforces_schema_bounds_non_blank_and_uniqueness() {
+        let base = |name: &str, steps: Vec<RoutineStep>| Routine {
+            name: name.into(),
+            plan: RoutinePlan {
+                request: "Export report".into(),
+                target: "FixtureApp".into(),
+                steps,
+            },
+        };
+        let valid = RoutinesSet {
+            routines: vec![
+                base(
+                    "weekly report",
+                    vec![
+                        RoutineStep::press("AXButton", "Export"),
+                        RoutineStep::plan(),
+                        RoutineStep {
+                            action: RoutineAction::Plan,
+                            role: Some("AXButton".into()),
+                            label: Some("Done".into()),
+                            word: None,
+                        },
+                    ],
+                ),
+                base(
+                    "daily summary",
+                    vec![RoutineStep::type_word("AXSearchField", "Search", 1)],
+                ),
+            ],
+        };
+        assert!(valid.validate().is_ok());
+
+        // Plan step with empty or whitespace-only role/label is rejected.
+        let empty_plan = RoutinesSet {
+            routines: vec![base(
+                "r1",
+                vec![RoutineStep {
+                    action: RoutineAction::Plan,
+                    role: Some(String::new()),
+                    label: Some(String::new()),
+                    word: None,
+                }],
+            )],
+        };
+        assert!(empty_plan.validate().is_err());
+
+        // Role > 64 chars or label > 200 chars rejected across all actions (including Plan).
+        let long_role = RoutinesSet {
+            routines: vec![base("r1", vec![RoutineStep::press("a".repeat(65), "OK")])],
+        };
+        assert!(long_role.validate().is_err());
+        let long_label = RoutinesSet {
+            routines: vec![base(
+                "r1",
+                vec![RoutineStep {
+                    action: RoutineAction::Plan,
+                    role: Some("AXButton".into()),
+                    label: Some("x".repeat(201)),
+                    word: None,
+                }],
+            )],
+        };
+        assert!(long_label.validate().is_err());
+
+        // Whitespace-only name / request / target / role / label rejected.
+        assert!(
+            RoutinesSet {
+                routines: vec![base("   ", vec![RoutineStep::plan()])]
+            }
+            .validate()
+            .is_err()
+        );
+        let mut blank_req = base("ok", vec![RoutineStep::plan()]);
+        blank_req.plan.request = " \t ".into();
+        assert!(
+            RoutinesSet {
+                routines: vec![blank_req]
+            }
+            .validate()
+            .is_err()
+        );
+        let mut blank_target = base("ok", vec![RoutineStep::plan()]);
+        blank_target.plan.target = "   ".into();
+        assert!(
+            RoutinesSet {
+                routines: vec![blank_target]
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RoutinesSet {
+                routines: vec![base("ok", vec![RoutineStep::focus("   ", "Search")])]
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RoutinesSet {
+                routines: vec![base("ok", vec![RoutineStep::focus("AXTextField", "   ")])]
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Duplicate normalized routine names rejected (case + whitespace collapsed).
+        let dup = RoutinesSet {
+            routines: vec![
+                base("Weekly  Report", vec![RoutineStep::plan()]),
+                base(" weekly report ", vec![RoutineStep::plan()]),
+            ],
+        };
+        assert!(dup.validate().is_err());
     }
 }

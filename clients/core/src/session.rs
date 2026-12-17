@@ -214,6 +214,8 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// True once the brain proved the configured `owner_token` (or when no token was configured).
+    brain_verified: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -254,6 +256,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            brain_verified: false,
             monitor: None,
             positioned_monitor: None,
             confirm_handler: None,
@@ -306,10 +309,21 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
-    fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
+    fn may_talk(&self) -> bool {
+        self.brain_verified || self.cfg.owner_token.is_none()
+    }
+
+    fn send_raw(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
         self.t.send_text(text)
+    }
+
+    fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
+        if !self.may_talk() {
+            return Err(NOT_OURS.into());
+        }
+        self.send_raw(kind, data)
     }
 
     fn binding(&self) -> Option<TargetBinding> {
@@ -327,7 +341,13 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => (None, Capture::Screen),
         };
         let capabilities = match self.cfg.capabilities {
-            Some(caps) => caps.to_wire(),
+            Some(mut caps) => {
+                // Private mode frames never include the drawing overlay (spec §1.2).
+                if target_app.is_some() {
+                    caps.draw_visible = false;
+                }
+                caps.to_wire()
+            }
             None => Capabilities::minimal(target_app.is_some()).to_wire(),
         };
         // The brain uses the first display until the frame metadata arrives.
@@ -360,14 +380,16 @@ impl<T: Transport> Client<T> {
         };
         let mut expected = None;
         if let Some(token) = &self.cfg.owner_token {
+            self.brain_verified = false;
             let nonce = owner::random_hex()?;
             create.owner_proof = Some(owner::proof(token, owner::Role::App, &nonce));
             expected = Some(owner::proof(token, owner::Role::Brain, &nonce));
             create.owner_nonce = Some(nonce);
         }
-        self.send(ev::SESSION_CREATE, &create)?;
+        self.send_raw(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
         let Some(expected) = expected else {
+            self.brain_verified = true;
             while Instant::now() < deadline {
                 let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
                 if let Some(BrainEvent::SessionCreated(c)) = event {
@@ -397,6 +419,7 @@ impl<T: Transport> Client<T> {
             if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
                 return Err(NOT_OURS.into());
             }
+            self.brain_verified = true;
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
             return Ok(c);
         }
@@ -413,6 +436,9 @@ impl<T: Transport> Client<T> {
 
     /// Send one 24 kHz mono PCM16LE audio chunk (`kind = 2`). Returns the assigned `seq`.
     pub fn send_audio_chunk(&mut self, pcm16le: &[u8]) -> Result<u32, String> {
+        if !self.may_talk() {
+            return Err(NOT_OURS.into());
+        }
         self.audio_seq = self.audio_seq.wrapping_add(1);
         let seq = self.audio_seq;
         self.t
@@ -435,6 +461,9 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_live_start(&mut self, provider: Option<&str>, speak: Option<bool>) -> Result<(), String> {
+        if !self.may_talk() {
+            return Err(NOT_OURS.into());
+        }
         self.resume_input();
         let payload = LiveStart {
             provider: provider.map(str::to_string),
@@ -461,6 +490,9 @@ impl<T: Transport> Client<T> {
 
     /// Sanitize and send `answer.insert`. Returns `Ok(false)` if nothing remains to insert.
     pub fn send_answer_insert(&mut self, text: &str) -> Result<bool, String> {
+        if !self.may_talk() {
+            return Err(NOT_OURS.into());
+        }
         let Some(payload) = AnswerInsert::sanitized(text) else {
             return Ok(false);
         };
@@ -491,6 +523,9 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        if !self.may_talk() {
+            return Err(NOT_OURS.into());
+        }
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -589,9 +624,19 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    fn advance_wait(&mut self) -> Result<(), String> {
+        if !self.stopped && self.wake.is_some_and(|w| Instant::now() >= w) {
+            self.run_queue()?;
+        }
+        Ok(())
+    }
+
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        if !self.may_talk() {
+            return Err(NOT_OURS.into());
+        }
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let text = match self.t.recv(timeout)? {
@@ -604,6 +649,7 @@ impl<T: Transport> Client<T> {
                 {
                     obs.on_voice_out(ts, seq, pcm);
                 }
+                self.advance_wait()?;
                 return Ok(None);
             }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
@@ -611,6 +657,7 @@ impl<T: Transport> Client<T> {
         };
         let event = BrainEvent::parse(&text)?;
         self.handle(&event)?;
+        self.advance_wait()?;
         Ok(Some(event))
     }
 
@@ -664,7 +711,9 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::ConfirmRequest(r) => {
                 let wait_s = r.effective_wait(self.cfg.confirm_countdown_s);
-                if let Some(obs) = self.observer.as_mut() {
+                if !self.stopped
+                    && let Some(obs) = self.observer.as_mut()
+                {
                     obs.on_confirm_request(r, wait_s);
                 }
                 let decision = if self.stopped {
