@@ -6,10 +6,15 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use serde_json::{Value, json};
+
+use crate::backend::{self, Accessibility, AxAction, Backends, Capture, Frame, FrameHold, Input};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, CommandImage, DisplayInfo, Mode, Point};
+
+/// Every `open` that reached a [`FakeInput`]: target, mode, Private app.
+pub type Opened = Rc<RefCell<Vec<(String, Mode, Option<String>)>>>;
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
@@ -21,6 +26,8 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    /// Set: every capture cycle is held for this reason (no grab).
+    pub hold: Rc<RefCell<Option<FrameHold>>>,
 }
 
 impl FakeCapture {
@@ -36,6 +43,7 @@ impl FakeCapture {
             windows: Vec::new(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            hold: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -73,6 +81,9 @@ impl Capture for FakeCapture {
             owner,
         })
     }
+    fn hold(&mut self, _display: u32, _plan: &CapturePlan) -> Option<FrameHold> {
+        self.hold.borrow().clone()
+    }
 }
 
 #[derive(Default)]
@@ -108,6 +119,14 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// Every `open` that reached the backend: target, mode, Private app.
+    pub opened: Opened,
+    /// Every `copy` that reached the backend: the base64 PNG and mode.
+    pub copied: Rc<RefCell<Vec<(String, Mode)>>>,
+    /// How many commands began (`Input::begin_command`).
+    pub commands: Rc<RefCell<u32>>,
+    /// What `Input::pointer` reports.
+    pub pointer: Rc<RefCell<Option<Point>>>,
 }
 
 impl Input for FakeInput {
@@ -150,6 +169,27 @@ impl Input for FakeInput {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
     }
+    fn begin_command(&mut self) {
+        *self.commands.borrow_mut() += 1;
+    }
+    /// Recorded, then the default: plans in dry-run, never launches.
+    fn open(&mut self, target: &str, mode: Mode, private: Option<&str>) -> Result<Value, String> {
+        self.opened
+            .borrow_mut()
+            .push((target.to_string(), mode, private.map(str::to_string)));
+        backend::default_open(target, mode, private)
+    }
+    fn copy(&mut self, image: &CommandImage, mode: Mode) -> Result<Value, String> {
+        assert_ne!(mode, Mode::Guide, "guide never copies");
+        if mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": ["copy"] }));
+        }
+        self.copied.borrow_mut().push((image.png.clone(), mode));
+        Ok(json!({ "via": "clipboard" }))
+    }
+    fn pointer(&self) -> Option<Point> {
+        *self.pointer.borrow()
+    }
 }
 
 impl FakeInput {
@@ -185,6 +225,11 @@ pub struct FakeHandles {
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub hold: Rc<RefCell<Option<FrameHold>>>,
+    pub opened: Opened,
+    pub copied: Rc<RefCell<Vec<(String, Mode)>>>,
+    pub commands: Rc<RefCell<u32>>,
+    pub pointer: Rc<RefCell<Option<Point>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -213,6 +258,11 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
+        hold: capture.hold.clone(),
+        opened: input.opened.clone(),
+        copied: input.copied.clone(),
+        commands: input.commands.clone(),
+        pointer: input.pointer.clone(),
     };
     (
         Backends {

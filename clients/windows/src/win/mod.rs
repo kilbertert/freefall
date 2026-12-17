@@ -1,12 +1,21 @@
 //! The real Windows backends. Compiled on Windows only; every decision they
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
+pub mod audio;
 pub mod ax;
 pub mod capture;
+pub mod creds;
+pub mod hotkeys;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod open;
+pub mod overlay;
 pub mod probe;
+pub mod startup;
+pub mod tray;
+pub mod tts;
+pub mod window_host;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
@@ -49,7 +58,7 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
         ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        input: Box::new(input::WinInput::new(target)),
         probe: Box::new(probe::WinProbe),
     })
 }

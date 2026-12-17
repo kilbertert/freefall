@@ -6,7 +6,7 @@
 //! drag X1 Y1 X2 Y2    scroll X Y DX DY                       type "text"
 //! press KEY[+KEY]     hold KEY | release KEY                 wait MS
 //! press #N            type #N "text"                         focus #N
-//! open "App or folder"
+//! open "App or folder"  copy X Y W H
 //! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
 //! ```
 //!
@@ -85,6 +85,14 @@ pub enum Line {
     /// events, but it acts.
     Open {
         target: String,
+    },
+    /// Put the brain's crop of the frame (`cmd.image`, a base64 PNG) on the
+    /// clipboard. The rectangle is frame pixels; the client never re-crops.
+    Copy {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
     },
     /// say, done, note, task, inspect, point: nothing is posted.
     NoInput {
@@ -335,6 +343,21 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
+        "copy" => {
+            let (x, y, w, h) = (
+                int(toks.next())?,
+                int(toks.next())?,
+                int(toks.next())?,
+                int(toks.next())?,
+            );
+            if w <= 0 || h <= 0 {
+                return Err("copy needs positive W H".into());
+            }
+            if toks.next().is_some() {
+                return Err("copy takes X Y W H only".into());
+            }
+            Line::Copy { x, y, w, h }
+        }
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
@@ -474,6 +497,28 @@ mod tests {
             }
         );
         assert!(open.posts_input(), "open acts, so the mode gate applies");
+    }
+
+    #[test]
+    fn parses_copy() {
+        let copy = parse("copy 10, 20 30 40").unwrap();
+        assert_eq!(
+            copy,
+            Line::Copy {
+                x: 10,
+                y: 20,
+                w: 30,
+                h: 40
+            }
+        );
+        assert!(
+            copy.posts_input(),
+            "copy writes the clipboard, so the mode gate applies"
+        );
+        assert_eq!(copy.point(), None, "copy posts no pointer event");
+        for bad in ["copy", "copy 1 2 3", "copy 1 2 0 4", "copy 1 2 3 -4", "copy 1 2 3 4 5"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

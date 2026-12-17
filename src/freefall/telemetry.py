@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 import uuid
 from codecs import BOM_UTF8
@@ -16,6 +17,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from . import _win32
 from .clock import SessionClock
 
 
@@ -30,10 +32,26 @@ class Telemetry:
             d = Path(runs_dir)
             # Typed text lands here: a new runs dir and every log are owner-only.
             # An existing dir keeps the mode its owner gave it.
-            d.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self.path = d / f"{self.session_id}.jsonl"
-            fd = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-            self._fh = os.fdopen(fd, "a", encoding="utf-8")
+            if sys.platform == "win32":
+                try:
+                    d.mkdir(parents=True, exist_ok=False)
+                except FileExistsError:
+                    pass
+                else:
+                    _win32.set_private_dacl(d)
+                self.path = d / f"{self.session_id}.jsonl"
+                fd = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+                try:
+                    _win32.set_private_dacl(self.path)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._fh = os.fdopen(fd, "a", encoding="utf-8")
+            else:
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self.path = d / f"{self.session_id}.jsonl"
+                fd = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+                self._fh = os.fdopen(fd, "a", encoding="utf-8")
 
     def event(self, type_: str, **fields: Any) -> None:
         if not self._fh:

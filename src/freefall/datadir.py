@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import _win32
 from .app_notes import FILE_NAME as NOTES_FILE
 
 TASKS_FILE = "tasks.sqlite"
@@ -70,7 +71,7 @@ def _privacy(folder: Path) -> tuple[str, str]:
     except OSError:
         return "missing", "not created yet"
     if sys.platform == "win32":
-        return "private", "your user profile's access rules apply"
+        return _win32.inspect_private_path(folder)
     if info.st_uid != os.getuid():
         return "shared", f"owned by user {info.st_uid}, not you"
     if info.st_mode & 0o077:
@@ -80,16 +81,32 @@ def _privacy(folder: Path) -> tuple[str, str]:
 
 def _writable(folder: Path) -> str:
     """Say whether a file can actually be created, not whether the mode bits
-    look right: a read-only disk or a full one looks writable otherwise."""
+    look right: a read-only disk or a full one looks writable otherwise.
+
+    Avoids ``tempfile.mkstemp`` because on Windows CPython retries
+    ``PermissionError`` up to ``TMP_MAX`` (2^31-1) times when an NTFS DACL
+    denies writes while ``os.access(dir, W_OK)`` still returns True.
+    """
     if not folder.is_dir():
         return "missing"
-    try:
-        fd, name = tempfile.mkstemp(dir=folder, prefix=".doctor-", suffix=".tmp")
-    except OSError as exc:
-        return f"not writable ({exc.strerror or type(exc).__name__})"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    probe: Path | None = None
+    for _ in range(8):
+        candidate = folder / f".doctor-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o600)
+            probe = candidate
+            break
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            return f"not writable ({exc.strerror or type(exc).__name__})"
+    if fd is None or probe is None:
+        return "not writable (FileExistsError)"
     os.close(fd)
     try:
-        Path(name).unlink()
+        probe.unlink()
     except OSError:
         pass
     return "writable"

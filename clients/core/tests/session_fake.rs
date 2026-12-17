@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::{AxAction, FrameHold, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -827,6 +827,122 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
 }
 
 #[test]
+fn open_reaches_the_input_backend_with_the_private_app() {
+    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "mode": mode}]);
+    // Full screen: the backend gets the target and no Private app.
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    command(&mut brain, &mut c, open("https://example.com", "background"));
+    assert_eq!(
+        h.opened.borrow().last().unwrap(),
+        &(
+            "https://example.com".to_string(),
+            Mode::Background,
+            Some("FixtureApp".to_string())
+        ),
+        "the backend decides Private rules (a bound browser may open a link)"
+    );
+    // Dry-run goes to the backend too (it resolves without launching).
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let r = command(&mut brain, &mut c, open("Notepad", "dry-run"));
+    assert_eq!(r[0]["observed"]["via"], json!("dry-run"));
+    assert_eq!(
+        h.opened.borrow().as_slice(),
+        &[("Notepad".to_string(), Mode::DryRun, None)]
+    );
+}
+
+#[test]
+fn open_and_copy_are_refused_in_guide_before_any_backend() {
+    let (mut c, mut brain, h) = session(Mode::Guide, false);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "open \"Notepad\""},
+            {"cmd_id": "c2", "line": "copy 0 0 20 20", "image": {"png": "iVBORw0KGgo="}},
+        ]),
+    );
+    for res in &r {
+        assert_eq!(res["ok"], json!(false), "{res}");
+        assert!(res["error"].as_str().unwrap().starts_with("guide_mode"), "{res}");
+    }
+    assert!(h.opened.borrow().is_empty());
+    assert!(h.copied.borrow().is_empty());
+}
+
+#[test]
+fn copy_needs_its_picture_plans_in_dry_run_and_writes_in_acting_modes() {
+    let png = json!({"png": "iVBORw0KGgo=", "width": 20, "height": 20});
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "copy 0 0 20 20", "image": png},
+            {"cmd_id": "c2", "line": "copy 0 0 20 20"},
+        ]),
+    );
+    assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["copy"]}));
+    assert_eq!(r[1]["error"], json!("bad_command: copy came without a picture"));
+    assert!(h.copied.borrow().is_empty(), "dry-run writes no clipboard");
+
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "copy 0 0 20 20", "image": png}]),
+    );
+    assert_eq!(r[0]["observed"], json!({"via": "clipboard"}));
+    assert_eq!(
+        h.copied.borrow().as_slice(),
+        &[("iVBORw0KGgo=".to_string(), Mode::Background)]
+    );
+    assert!(h.posted.borrow().is_empty(), "copy posts no input events");
+}
+
+#[test]
+fn every_command_begins_on_the_input_backend() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "say \"a\""), cmd("c2", "bogus line"), cmd("c3", "click 1 1")]),
+    );
+    assert_eq!(*h.commands.borrow(), 3, "noop, rejected and acting lines all begin");
+}
+
+#[test]
+fn a_held_frame_sends_nothing_and_client_state_says_why() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    *h.pointer.borrow_mut() = Some(Point { x: 5.0, y: 6.0 });
+    *h.hold.borrow_mut() = Some(FrameHold {
+        reason: "passwordField".into(),
+        message: "Paused: password field focused".into(),
+    });
+    assert!(!c.capture_once().unwrap(), "held: no frame");
+    assert_eq!(*h.grabs.borrow(), 0, "not even grabbed");
+    let state = brain.expect("client.state");
+    assert_eq!(state["frames_held"], json!("passwordField"));
+    assert_eq!(state["pointer"], json!({"x": 5.0, "y": 6.0}));
+    let since = state["frames_held_since"].as_f64().unwrap();
+    assert_eq!(c.frames_held(), Some(("passwordField", since)));
+    // Still held: no repeat state, and the periodic state carries the hold.
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.idle(), "unchanged hold sends nothing new");
+    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, None).unwrap();
+    let state = brain.expect("client.state");
+    assert_eq!(state["frames_held"], json!("passwordField"));
+    assert_eq!(state["frames_held_since"], json!(since));
+    // Frames flow again: one state without the hold, then the frame.
+    *h.hold.borrow_mut() = None;
+    assert!(c.capture_once().unwrap());
+    let state = brain.expect("client.state");
+    assert_eq!(state.get("frames_held"), None, "{state}");
+    assert_eq!(brain.expect("media")["seq"], json!(1));
+    assert_eq!(c.frames_held(), None);
+}
+
+#[test]
 fn client_state_never_names_another_app() {
     let (mut c, mut brain, _) = session(Mode::DryRun, true);
     let other = TargetBinding { pid: 7, start_time: 7 };
@@ -1041,4 +1157,607 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+#[test]
+fn interactive_confirm_handler_and_pending_confirms_with_fail_closed_escape() {
+    use freefall_client_core::ConfirmDecision;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.cfg.confirm_countdown_s = 3.0;
+    let seen = Rc::new(RefCell::new(Vec::<(String, f64)>::new()));
+    let seen_cb = seen.clone();
+    c.set_confirm_handler(Box::new(move |req: &ConfirmRequest, wait_s: f64| {
+        seen_cb.borrow_mut().push((req.confirm_id.clone(), wait_s));
+        if req.confirm_id == "imm" {
+            ConfirmDecision::Respond(true)
+        } else {
+            ConfirmDecision::Pending
+        }
+    }));
+
+    // Immediate interactive approval with 60 s capped to 3 s.
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "imm", "cmd_id": "c1", "summary": "send email", "countdown_s": 60.0}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "imm", "approved": true})
+    );
+    assert_eq!(seen.borrow()[0], ("imm".to_string(), 3.0));
+
+    // Pending confirmation: nothing sent until UI calls send_confirm_reply.
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "pill1", "cmd_id": "c2", "summary": "delete file", "countdown_s": 2.0}),
+    );
+    c.pump(T).unwrap();
+    assert!(brain.idle());
+    assert_eq!(c.pending_confirms(), ["pill1"]);
+    assert_eq!(seen.borrow()[1], ("pill1".to_string(), 2.0));
+    c.send_confirm_reply("pill1", true).unwrap();
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "pill1", "approved": true})
+    );
+    assert!(c.pending_confirms().is_empty());
+
+    // Pending confirmation when user presses Esc twice: auto-denied before NACK.
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "pill2", "summary": "quit app", "countdown_s": 10.0}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(c.pending_confirms(), ["pill2"]);
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert_eq!(c.on_user_event(esc(1.2)).unwrap(), Decision::KillAll);
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "pill2", "approved": false})
+    );
+    assert_eq!(brain.expect(ev::INPUT_NACK)["scope"], json!("escape"));
+    assert!(c.pending_confirms().is_empty());
+}
+
+#[test]
+fn session_observer_receives_all_brain_events_and_voice_out_frames() {
+    use freefall_client_core::SessionObserver;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct Log {
+        events: Vec<String>,
+        voice_chunks: Vec<(u32, Vec<u8>)>,
+    }
+
+    struct Recorder(Rc<RefCell<Log>>);
+
+    impl SessionObserver for Recorder {
+        fn on_label_updated(&mut self, l: &LabelUpdated) {
+            self.0.borrow_mut().events.push(format!("label:{}", l.label));
+        }
+        fn on_safety_started(&mut self, e: &SafetyEvent) {
+            self.0.borrow_mut().events.push(format!("safety_started:{}", e.cmd_id));
+        }
+        fn on_safety_finished(&mut self, e: &SafetyEvent) {
+            self.0.borrow_mut().events.push(format!("safety_finished:{}", e.cmd_id));
+        }
+        fn on_confirm_request(&mut self, r: &ConfirmRequest, wait_s: f64) {
+            self.0
+                .borrow_mut()
+                .events
+                .push(format!("confirm:{}:{wait_s}", r.confirm_id));
+        }
+        fn on_ink_draw(&mut self, i: &InkDraw) {
+            self.0.borrow_mut().events.push(format!("ink:{:?}", i.shape));
+        }
+        fn on_say(&mut self, s: &Say) {
+            self.0.borrow_mut().events.push(format!("say:{}", s.text));
+        }
+        fn on_task_updated(&mut self, t: &TaskUpdated) {
+            self.0
+                .borrow_mut()
+                .events
+                .push(format!("task:{}:{}", t.task_id, t.state));
+        }
+        fn on_clock_report(&mut self, r: &ClockReport) {
+            self.0.borrow_mut().events.push(format!("clock:{}", r.cmd_id));
+        }
+        fn on_live_state(&mut self, l: &LiveState) {
+            self.0.borrow_mut().events.push(format!("live_state:{}", l.on));
+        }
+        fn on_live_transcript(&mut self, t: &LiveTranscript) {
+            self.0.borrow_mut().events.push(format!("live_tx:{}", t.text));
+        }
+        fn on_live_activity(&mut self, a: &LiveActivity) {
+            self.0.borrow_mut().events.push(format!("live_act:{:?}", a.interrupted));
+        }
+        fn on_voice_out(&mut self, _ts: f64, seq: u32, pcm: &[u8]) {
+            self.0.borrow_mut().voice_chunks.push((seq, pcm.to_vec()));
+        }
+        fn on_error(&mut self, e: &ErrorEvent) {
+            self.0.borrow_mut().events.push(format!("error:{}", e.code));
+        }
+    }
+
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let log = Rc::new(RefCell::new(Log::default()));
+    c.set_observer(Box::new(Recorder(log.clone())));
+
+    brain.say(ev::LABEL_UPDATED, json!({"label": "Thinking"}));
+    brain.say(
+        ev::SAFETY_STARTED,
+        json!({"cmd_id": "c1", "target": {"x": 100, "y": 200}, "frame_seq": 1}),
+    );
+    brain.say(
+        ev::SAFETY_FINISHED,
+        json!({"cmd_id": "c1", "outcome": "allow", "risk": 0.1}),
+    );
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "k1", "summary": "delete", "countdown_s": 60}),
+    );
+    brain.say(
+        ev::INK_DRAW,
+        json!({"shape": "rect", "params": {"x": 1, "y": 2, "w": 3, "h": 4}}),
+    );
+    brain.say(ev::SAY, json!({"text": "Done"}));
+    brain.say(
+        ev::TASK_UPDATED,
+        json!({"task_id": 7, "state": "active", "title": "go", "origin": "user"}),
+    );
+    brain.say(ev::CLOCK_REPORT, json!({"cmd_id": "c1", "obs": 10.0, "inf": 250.0}));
+    brain.say(
+        ev::LIVE_STATE,
+        json!({"on": true, "provider": "gemini-live:gemini-live-1", "fps": 1.0, "audio_rate": 24000}),
+    );
+    brain.say(
+        ev::LIVE_TRANSCRIPT,
+        json!({"role": "agent", "text": "Opening search", "final": false}),
+    );
+    brain.say(
+        ev::LIVE_ACTIVITY,
+        json!({"who": "agent", "active": false, "interrupted": true}),
+    );
+    brain.say(ev::ERROR, json!({"code": "audio", "message": "No key"}));
+    brain
+        .0
+        .send_binary(media::encode(media::MediaKind::VoiceOut, 2.5, 9, &[1, 2, 3, 4]))
+        .unwrap();
+
+    for _ in 0..13 {
+        c.pump(T).unwrap();
+    }
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "k1", "approved": false}),
+        "headless policy still denies automatically when no ConfirmHandler is set"
+    );
+    assert_eq!(
+        log.borrow().events,
+        [
+            "label:Thinking",
+            "safety_started:c1",
+            "safety_finished:c1",
+            "confirm:k1:10",
+            "ink:Rect",
+            "say:Done",
+            "task:7:active",
+            "clock:c1",
+            "live_state:true",
+            "live_tx:Opening search",
+            "live_act:Some(true)",
+            "error:audio",
+        ]
+    );
+    assert_eq!(log.borrow().voice_chunks, vec![(9, vec![1, 2, 3, 4])]);
+
+    // After Esc twice, voice_out frames are silenced.
+    c.on_user_event(esc(1.0)).unwrap();
+    c.on_user_event(esc(1.2)).unwrap();
+    brain.expect(ev::INPUT_NACK);
+    brain
+        .0
+        .send_binary(media::encode(media::MediaKind::VoiceOut, 3.0, 10, &[9, 9]))
+        .unwrap();
+    c.pump(T).unwrap();
+    assert_eq!(log.borrow().voice_chunks.len(), 1);
+}
+
+#[test]
+fn client_sends_all_full_capability_events_and_respects_private_state_guard() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("freefall-windows/0.3");
+    cfg.mode = Mode::DryRun;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    cfg.confirmations = false;
+    cfg.app_notes = false;
+    cfg.capabilities = Some(Capabilities::desktop(true, true, true, true));
+
+    let mut brain = Brain(brain_end);
+    brain.say(
+        ev::SESSION_CREATED,
+        json!({"session": "s_1", "brain": "freefall/0.3", "routines": true}),
+    );
+    let mut c = Client::new(cfg, client_end, backends);
+    let created = c.start(T).unwrap();
+    assert_eq!(created.routines, Some(true));
+    let create = brain.expect(ev::SESSION_CREATE);
+    assert_eq!(create["capture"], json!("app"));
+    assert_eq!(create["confirmations"], json!(false));
+    assert_eq!(create["app_notes"], json!(false));
+    // Private mode excludes draw.visible while keeping draw and routines.
+    assert_eq!(
+        create["capabilities"],
+        json!(["ax.query", "ax.elements", "live", "voice.out", "draw", "routines"])
+    );
+
+    // Audio chunk + audio end (with and without pointer).
+    let pcm = vec![0x10u8, 0x20, 0x30, 0x40];
+    assert_eq!(c.send_audio_chunk(&pcm).unwrap(), 1);
+    let raw = match brain.0.recv(T).unwrap().unwrap() {
+        Incoming::Binary(b) => b,
+        other => panic!("{other:?}"),
+    };
+    let (kind, _ts, seq, payload) = media::decode(&raw).unwrap();
+    assert_eq!((kind, seq, payload), (media::MediaKind::AudioIn, 1, pcm.as_slice()));
+
+    c.send_audio_end(None).unwrap();
+    assert_eq!(brain.expect(ev::INPUT_AUDIO_END), json!({}));
+    c.send_audio_end(Some(Point { x: 100.4, y: 200.6 })).unwrap();
+    assert_eq!(
+        brain.expect(ev::INPUT_AUDIO_END),
+        json!({"pointer": {"x": 100.0, "y": 201.0}})
+    );
+
+    // Draw events.
+    c.send_draw_event(&DrawEvent::dismissed(vec!["box_1".into()], true))
+        .unwrap();
+    assert_eq!(
+        brain.expect(ev::DRAW_EVENT),
+        json!({"kind": "dismissed", "ids": ["box_1"], "by": "user"})
+    );
+
+    // Live start/stop.
+    c.send_live_start(Some(DEFAULT_LIVE_PROVIDER), Some(true)).unwrap();
+    assert_eq!(
+        brain.expect(ev::LIVE_START),
+        json!({"provider": DEFAULT_LIVE_PROVIDER, "speak": true})
+    );
+    c.send_live_stop().unwrap();
+    assert_eq!(brain.expect(ev::LIVE_STOP), json!({}));
+
+    // Memory capped at MAX_MEMORY_CHARS.
+    c.send_memory_set(&"a".repeat(MAX_MEMORY_CHARS + 20)).unwrap();
+    assert_eq!(
+        brain.expect(ev::MEMORY_SET)["text"].as_str().unwrap().chars().count(),
+        MAX_MEMORY_CHARS
+    );
+
+    // Routines set (valid + invalid).
+    let routine = Routine {
+        name: "export".into(),
+        plan: RoutinePlan {
+            request: "Export report".into(),
+            target: "FixtureApp".into(),
+            steps: vec![RoutineStep::press("button", "Export")],
+        },
+    };
+    c.send_routines_set(vec![routine.clone()]).unwrap();
+    assert_eq!(brain.expect(ev::ROUTINES_SET)["routines"][0]["name"], json!("export"));
+    assert!(c.send_routines_set(vec![routine; MAX_ROUTINES + 1]).is_err());
+
+    // Answer insert sanitizes controls/bidi and drops empty.
+    assert!(!c.send_answer_insert(" \n\u{200B} ").unwrap());
+    assert!(c.send_answer_insert("Hello\n\t\u{202E}world").unwrap());
+    assert_eq!(brain.expect(ev::ANSWER_INSERT), json!({"text": "Hello world"}));
+
+    // Task actions.
+    c.send_task_activate(42i64).unwrap();
+    assert_eq!(brain.expect(ev::TASK_ACTIVATE), json!({"task_id": 42}));
+    c.send_task_dismiss("t_2").unwrap();
+    assert_eq!(brain.expect(ev::TASK_DISMISS), json!({"task_id": "t_2"}));
+    c.send_task_finish(42i64).unwrap();
+    assert_eq!(brain.expect(ev::TASK_FINISH), json!({"task_id": 42}));
+
+    // Full client.state strips foreign app name/bundle in Private mode.
+    let mut foreign = ClientState::new(vec![], Some("OtherApp".into()), Point { x: 5.0, y: 6.0 });
+    foreign.frontmost_bundle = Some("com.other.app".into());
+    foreign.frames_held = Some("passwordField".into());
+    foreign.frames_held_since = Some(1.25);
+    foreign.ax_focus = Some(AxFocus {
+        role: "button".into(),
+        title: "Save".into(),
+        context: None,
+        after_cmd: Some("c1".into()),
+    });
+    c.send_client_state(&foreign).unwrap();
+    let sent = brain.expect(ev::CLIENT_STATE);
+    assert_eq!(sent["frontmost_app"], Value::Null);
+    assert!(sent.get("frontmost_bundle").is_none());
+    assert_eq!(sent["frames_held"], json!("passwordField"));
+    assert_eq!(sent["ax_focus"]["role"], json!("button"));
+
+    // Matching target keeps app name and bundle.
+    let mut own = foreign;
+    own.frontmost_app = Some("FixtureApp".into());
+    own.frontmost_bundle = Some("com.fixture.app".into());
+    c.send_client_state(&own).unwrap();
+    let sent = brain.expect(ev::CLIENT_STATE);
+    assert_eq!(sent["frontmost_app"], json!("FixtureApp"));
+    assert_eq!(sent["frontmost_bundle"], json!("com.fixture.app"));
+}
+
+#[test]
+fn desktop_drive_consent_and_assistive_pointer_tolerance_work_end_to_end() {
+    use freefall_client_core::runner::parse_args_with_consent;
+    use freefall_client_core::safety::PointerTolerance;
+
+    // Headless parse_args refuses drive; explicit desktop consent allows it.
+    let drive_args: Vec<String> = ["--mode", "drive"].iter().map(|s| s.to_string()).collect();
+    assert!(freefall_client_core::runner::parse_args(&drive_args).is_err());
+    assert_eq!(parse_args_with_consent(&drive_args, true).unwrap().mode, Mode::Drive);
+
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-windows/0.3").with_drive_consent(true);
+    cfg.pointer_tolerance = PointerTolerance::Assistive;
+    let mut brain = Brain(brain_end);
+    brain.say(ev::SESSION_CREATED, json!({"session": "s_1", "brain": "freefall/0.3"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    let create = brain.expect(ev::SESSION_CREATE);
+    assert_eq!(create["mode"], json!("drive"));
+    assert_eq!(create["drive_consent"], json!(true));
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+
+    // Hold a key so the agent is busy in Drive mode.
+    command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+
+    // 40 pt drift across 10 events in 0.4 s is ignored under Assistive tolerance.
+    for i in 0..10 {
+        let ev = UserEvent {
+            kind: UserEventKind::MouseMove,
+            tag: 0,
+            t: 10.0 + i as f64 * 0.04,
+        };
+        assert_eq!(
+            c.on_user_event_at(
+                ev,
+                Some(Point {
+                    x: 100.0 + i as f64 * 4.0,
+                    y: 100.0
+                })
+            )
+            .unwrap(),
+            Decision::Ignore
+        );
+    }
+    assert!(brain.idle());
+
+    // Deliberate 60 pt move triggers Interrupt and releases shift.
+    let ev = UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: 0,
+        t: 10.45,
+    };
+    assert_eq!(
+        c.on_user_event_at(ev, Some(Point { x: 170.0, y: 100.0 })).unwrap(),
+        Decision::Interrupt
+    );
+    let nack = brain.expect(ev::INPUT_NACK);
+    assert_eq!(nack["scope"], json!("user-input"));
+    assert_eq!(nack["released"], json!(["shift"]));
+}
+
+#[test]
+fn wait_queue_advances_under_continuous_voice_out_and_live_text_traffic() {
+    use freefall_client_core::SessionObserver;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Counter {
+        voice: Rc<RefCell<usize>>,
+        transcripts: Rc<RefCell<usize>>,
+    }
+    impl SessionObserver for Counter {
+        fn on_voice_out(&mut self, _ts: f64, _seq: u32, _pcm: &[u8]) {
+            *self.voice.borrow_mut() += 1;
+        }
+        fn on_live_transcript(&mut self, _t: &LiveTranscript) {
+            *self.transcripts.borrow_mut() += 1;
+        }
+    }
+
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let voice = Rc::new(RefCell::new(0usize));
+    let transcripts = Rc::new(RefCell::new(0usize));
+    c.set_observer(Box::new(Counter {
+        voice: voice.clone(),
+        transcripts: transcripts.clone(),
+    }));
+
+    let line = |id: &str, l: &str| json!({"cmd_id": id, "line": l});
+    brain.say(
+        ev::COMMANDS,
+        json!({"cmds": [line("c1", "say \"a\""), line("c2", "wait 60"), line("c3", "say \"b\"")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["cmd_id"], json!("c1"));
+
+    // Stream continuous VoiceOut frames and live.transcript messages across the 60 ms wait
+    // so recv() always returns Some(...) and never hits the None timeout branch.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut seq = 1u32;
+    while c.results.len() < 3 && Instant::now() < deadline {
+        brain
+            .0
+            .send_binary(media::encode(
+                media::MediaKind::VoiceOut,
+                seq as f64 * 0.01,
+                seq,
+                &[1, 2],
+            ))
+            .unwrap();
+        brain.say(
+            ev::LIVE_TRANSCRIPT,
+            json!({"role": "agent", "text": format!("chunk {seq}"), "final": false}),
+        );
+        seq += 1;
+        std::thread::sleep(Duration::from_millis(10));
+        c.pump(Duration::from_millis(50)).unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+    }
+    assert_eq!(c.results.len(), 3, "wait queue must not starve under Live traffic");
+    assert_eq!(c.results[1].cmd_id, "c2");
+    assert_eq!(c.results[2].cmd_id, "c3");
+    let results = brain.expect(ev::COMMAND_RESULTS)["results"].clone();
+    assert_eq!(results[0]["cmd_id"], json!("c2"));
+    assert_eq!(results[1]["cmd_id"], json!("c3"));
+    assert!(*voice.borrow() > 0);
+    assert!(*transcripts.borrow() > 0);
+}
+
+#[test]
+fn unverified_brain_fails_closed_on_all_post_failure_calls() {
+    use freefall_client_core::SessionObserver;
+    use freefall_client_core::session::NOT_OURS;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Trap(Rc<RefCell<usize>>);
+    impl SessionObserver for Trap {
+        fn on_confirm_request(&mut self, _: &ConfirmRequest, _: f64) {
+            *self.0.borrow_mut() += 1;
+        }
+        fn on_voice_out(&mut self, _: f64, _: u32, _: &[u8]) {
+            *self.0.borrow_mut() += 1;
+        }
+        fn on_say(&mut self, _: &Say) {
+            *self.0.borrow_mut() += 1;
+        }
+    }
+
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("freefall-windows/0.3");
+    cfg.owner_token = Some("a".repeat(64));
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut brain = Brain(brain_end);
+    // Spoofed brain replies without a valid owner_proof.
+    brain.say(ev::SESSION_CREATED, json!({"session": "s_spoof", "brain": "evil"}));
+
+    let mut c = Client::new(cfg, client_end, backends);
+    let obs_hits = Rc::new(RefCell::new(0usize));
+    c.set_observer(Box::new(Trap(obs_hits.clone())));
+
+    assert_eq!(c.start(T).unwrap_err(), NOT_OURS);
+    brain.expect(ev::SESSION_CREATE);
+
+    // Every outgoing call fails closed and sends nothing.
+    assert_eq!(c.capture_once().unwrap_err(), NOT_OURS);
+    assert_eq!(c.send_text("hi").unwrap_err(), NOT_OURS);
+    assert_eq!(c.send_audio_chunk(&[1, 2, 3, 4]).unwrap_err(), NOT_OURS);
+    assert_eq!(c.send_audio_end(None).unwrap_err(), NOT_OURS);
+    assert_eq!(c.send_live_start(None, None).unwrap_err(), NOT_OURS);
+    assert_eq!(c.send_answer_insert("hello").unwrap_err(), NOT_OURS);
+    assert_eq!(
+        c.send_state(vec![], Point { x: 0.0, y: 0.0 }, None).unwrap_err(),
+        NOT_OURS
+    );
+
+    // Incoming commands, queries, confirms, and voice_out are never acted on.
+    brain.say(
+        ev::COMMANDS,
+        json!({"cmds": [{"cmd_id": "c1", "line": "click 10 10", "mode": "background"}]}),
+    );
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "k1", "summary": "delete", "countdown_s": 5}),
+    );
+    brain.say(ev::AX_QUERY, json!({"query_id": "q1"}));
+    brain
+        .0
+        .send_binary(media::encode(media::MediaKind::VoiceOut, 1.0, 1, &[5, 6]))
+        .unwrap();
+    assert_eq!(c.pump(T).unwrap_err(), NOT_OURS);
+
+    assert!(brain.idle(), "nothing leaves the client after failed verification");
+    assert_eq!(*h.grabs.borrow(), 0);
+    assert!(h.posted.borrow().is_empty());
+    assert!(h.ax_reads.borrow().is_empty());
+    assert_eq!(*obs_hits.borrow(), 0);
+}
+
+#[test]
+fn private_mode_strips_draw_visible_and_stopped_session_suppresses_confirm_observer() {
+    use freefall_client_core::SessionObserver;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct ConfirmSpy(Rc<RefCell<usize>>);
+    impl SessionObserver for ConfirmSpy {
+        fn on_confirm_request(&mut self, _: &ConfirmRequest, _: f64) {
+            *self.0.borrow_mut() += 1;
+        }
+    }
+
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("freefall-windows/0.3");
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    // Caller mistakenly sets draw_visible = true with Private capture scope.
+    cfg.capabilities = Some(Capabilities {
+        ax_query: true,
+        ax_elements: true,
+        live: true,
+        voice_out: true,
+        draw: true,
+        draw_visible: true,
+        routines: false,
+    });
+    let mut brain = Brain(brain_end);
+    brain.say(ev::SESSION_CREATED, json!({"session": "s_1", "brain": "freefall/0.3"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    let spy_hits = Rc::new(RefCell::new(0usize));
+    c.set_observer(Box::new(ConfirmSpy(spy_hits.clone())));
+    c.start(T).unwrap();
+
+    let caps = brain.expect(ev::SESSION_CREATE)["capabilities"].clone();
+    assert_eq!(caps, json!(["ax.query", "ax.elements", "live", "voice.out", "draw"]));
+
+    // Stop the session via Esc twice, then receive confirm.request: auto-denied without observer UI trigger.
+    c.on_user_event(esc(1.0)).unwrap();
+    c.on_user_event(esc(1.2)).unwrap();
+    brain.expect(ev::INPUT_NACK);
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "after_stop", "summary": "send", "countdown_s": 10}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "after_stop", "approved": false})
+    );
+    assert_eq!(*spy_hits.borrow(), 0, "stopped session must not pop up confirm UI");
 }

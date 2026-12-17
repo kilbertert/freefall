@@ -15,8 +15,12 @@ make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (ne
 make build-clients      # release binaries
 ```
 
-The Windows client's real backends, its fixture app, end-to-end test and MSI
-packaging: `windows/README.md`.
+The Windows desktop app (`Freefall.exe` — system tray, 360px popover, 720×700
+onboarding, 7-pane Settings, 6-clock History, 60 Hz Buddy & Guide drawing
+overlay, WASAPI/TTS/on-device STT/Live voice, Windows Credential Manager,
+one-line `scripts/install.ps1`), CLI (`freefall-windows.exe`), real backends,
+fixture app, end-to-end tests, and WiX 5 MSI packaging are documented in
+`windows/README.md`.
 
 Every test runs on any OS: the OS seams (`core/src/backend.rs`: capture,
 accessibility, input, process identity) have fakes (`core/src/fakes.rs`) that

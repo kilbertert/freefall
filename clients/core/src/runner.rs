@@ -36,6 +36,12 @@ pub struct Args {
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_with_consent(args, false)
+}
+
+/// Parse CLI arguments; `--mode drive` is allowed only when the caller
+/// obtained explicit desktop-app consent (`drive_consent == true`).
+pub fn parse_args_with_consent(args: &[String], drive_consent: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -60,15 +66,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    if a.mode == Mode::Drive && !drive_consent {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
@@ -202,18 +200,10 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
-    mut hooks: RunHooks,
-    mut output: impl FnMut(String),
+    hooks: RunHooks,
+    output: impl FnMut(String),
 ) -> Result<(), String> {
-    // Don't submit a task the client would abandon at once.
-    if a.text.is_some() && a.seconds == 0 {
-        return Err(TASK_TIMEOUT.into());
-    }
     let mut cfg = ClientConfig::new(client_name);
-    // A brain this launch started proves its token before anything is sent
-    // (Session::start fails otherwise); any other brain is named unverified.
-    cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
-    let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -233,7 +223,34 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    run_with_config(cfg, &a.brain, a.text.as_deref(), a.seconds, backends, hooks, output)
+}
+
+/// Run a session from an explicit [`ClientConfig`] (allowing desktop apps to pass
+/// `Mode::Drive` with `drive_consent: true`, custom capabilities, and pointer tolerance).
+pub fn run_with_config(
+    mut cfg: ClientConfig,
+    brain_url: &str,
+    text: Option<&str>,
+    seconds: u64,
+    backends: Backends,
+    mut hooks: RunHooks,
+    mut output: impl FnMut(String),
+) -> Result<(), String> {
+    // Don't submit a task the client would abandon at once.
+    if text.is_some() && seconds == 0 {
+        return Err(TASK_TIMEOUT.into());
+    }
+    if cfg.mode == Mode::Drive && !cfg.drive_consent {
+        return Err("drive mode needs explicit drive_consent in ClientConfig".into());
+    }
+    // A brain this launch started proves its token before anything is sent
+    // (Session::start fails otherwise); any other brain is named unverified.
+    if cfg.owner_token.is_none() {
+        cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(brain_url));
+    }
+    let verified = cfg.owner_token.is_some();
+    let t = WsTransport::connect(brain_url, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
@@ -241,14 +258,14 @@ pub fn run_with_output(
     if verified {
         output("brain verified: it is the brain this launch started".into());
     } else {
-        output(format!("{NOT_VERIFIED} at {}", a.brain));
+        output(format!("{NOT_VERIFIED} at {brain_url}"));
     }
     output(disclosure::line(&created, &disclosure::env_base_url));
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    let Some(text) = text else {
         output(NO_SCREEN_SENT.into());
         return Ok(());
     };
@@ -256,7 +273,7 @@ pub fn run_with_output(
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
-        recipients.extend(disclosure::brain_recipient(&a.brain));
+        recipients.extend(disclosure::brain_recipient(brain_url));
         gate.check(&recipients, &mut output)?;
     }
     let sent = c.capture_once()?;
@@ -270,7 +287,7 @@ pub fn run_with_output(
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = wait_for_task(&mut c, Duration::from_secs(seconds), || start.elapsed());
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();

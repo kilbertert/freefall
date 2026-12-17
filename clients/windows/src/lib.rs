@@ -20,11 +20,21 @@
 //! The `win` module only calls the Windows APIs and is compiled on Windows
 //! (checked from a Mac with `make check-windows`).
 
+pub mod audio;
 pub mod background;
 pub mod brain;
+pub mod draw;
+pub mod exec;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod open_target;
+pub mod overlay;
+pub mod secure_mask;
+pub mod selftest;
+pub mod state;
+pub mod subcommands;
+pub mod ui;
 pub mod uia;
 pub mod winlist;
 
@@ -61,6 +71,9 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = subcommands::try_run(&args) {
+        return code;
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {

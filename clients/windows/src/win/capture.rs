@@ -7,11 +7,17 @@
 //! Capture sessions stay open between frames, so Windows keeps its yellow
 //! capture border around what is being shared for the whole run: the
 //! system's own live indicator, next to the client's disclosure line.
+//!
+//! `SecureFieldMask` (spec §8.2) runs before every frame: a focused password
+//! field, or a focused element UI Automation cannot vouch for, holds the frame
+//! (`Capture::hold`, nothing is read back or sent); otherwise every password
+//! field on screen is painted black in the BGRA pixels before the downscale
+//! and the JPEG encoder ever see them.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame};
+use freefall_client_core::backend::{Capture, Frame, FrameHold};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -34,9 +40,12 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{BOOL, Interface};
 
+use super::ax::{self, SecureProbe};
 use super::jpeg::Jpeg;
 use super::probe;
+use crate::exec;
 use crate::frame::{self, Bgra, Layer};
+use crate::secure_mask::{MaskScope, MaskVerdict, PageCheck, SecureFieldMask};
 use crate::winlist;
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -253,6 +262,13 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// UI Automation for the focused-field check and the password scan.
+    secure: SecureProbe,
+    mask: SecureFieldMask,
+    /// The mask's clock.
+    started: Instant,
+    /// This cycle's verdict from `hold`, used by the `grab` that follows.
+    pending: Option<MaskVerdict>,
 }
 
 impl WinCapture {
@@ -277,7 +293,43 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            secure: SecureProbe::new()?,
+            mask: SecureFieldMask::new(),
+            started: Instant::now(),
+            pending: None,
         })
+    }
+
+    /// Both mask layers for one frame. A focused password field (or one UI
+    /// Automation cannot vouch for) holds it; otherwise the password fields
+    /// on screen are the rects to black out. Published for the drawing board.
+    fn verdict(&mut self, plan: &CapturePlan) -> MaskVerdict {
+        let now = self.started.elapsed().as_secs_f64();
+        let private_pid = plan.keep.as_ref().and(self.target).map(|t| t.pid);
+        let (focus, focused) = self.secure.focus(private_pid);
+        let scope = match private_pid {
+            Some(pid) => MaskScope::App { pid },
+            None => MaskScope::Screen {
+                front_pid: ax::foreground_pid(),
+            },
+        };
+        let secure = &self.secure;
+        let verdict = self
+            .mask
+            .evaluate(scope, now, focus, &mut |pid| secure.scan(pid), &mut |_| {
+                focused.as_ref().map_or(PageCheck::Failed, |doc| secure.page_check(doc))
+            });
+        exec::publish_password_rects(self.mask.known_password_rects());
+        verdict
+    }
+
+    /// The rects to black out for this grab, or why it is held. Uses the
+    /// verdict `hold` just made; a grab without one evaluates on its own.
+    fn mask_rects(&mut self, plan: &CapturePlan) -> Result<Vec<[f64; 4]>, String> {
+        match self.pending.take().unwrap_or_else(|| self.verdict(plan)) {
+            MaskVerdict::Hold { reason, .. } => Err(format!("capture: {}", reason.log_line())),
+            MaskVerdict::Mask(rects) => Ok(rects),
+        }
     }
 
     fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
@@ -387,10 +439,14 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        // Password pixels are painted black here, before `fit` and the JPEG
+        // encoder: they never reach a downscaled or encoded buffer.
+        let rects = self.mask_rects(plan)?;
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
-            let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            SecureFieldMask::mask_bgra(&mut img, plan.region, &rects);
             return self.encode(img, None);
         };
         // Private mode: only the bound instance's own windows, each from its
@@ -441,7 +497,26 @@ impl Capture for WinCapture {
                 keep: *part,
             })
             .collect();
-        let img = frame::composite(plan.region, &layers);
+        let mut img = frame::composite(plan.region, &layers);
+        drop(layers);
+        SecureFieldMask::mask_bgra(&mut img, plan.region, &rects);
         self.encode(img, Some(target))
+    }
+
+    fn hold(&mut self, _display: u32, plan: &CapturePlan) -> Option<FrameHold> {
+        let verdict = self.verdict(plan);
+        let hold = match &verdict {
+            MaskVerdict::Hold { reason, .. } => Some(FrameHold {
+                reason: reason.wire_code().into(),
+                message: reason.overlay_message().into(),
+            }),
+            MaskVerdict::Mask(_) => None,
+        };
+        self.pending = Some(verdict);
+        hold
+    }
+
+    fn password_rects(&self) -> Vec<[f64; 4]> {
+        self.mask.known_password_rects().to_vec()
     }
 }

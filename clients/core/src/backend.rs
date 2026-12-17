@@ -1,9 +1,28 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use serde_json::{Value, json};
+
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, CommandImage, DisplayInfo, Mode, Point};
+
+/// `open` on a client without a launcher (the default [`Input::open`]).
+pub const NO_OPEN: &str = "bad_command: this client cannot open apps or folders yet";
+/// `copy` on a client without a clipboard writer (the default [`Input::copy`]).
+pub const NO_COPY: &str = "bad_command: this client cannot copy pictures yet";
+
+/// A capture cycle whose pixels must not leave the machine (the Windows
+/// `SecureFieldMask` focused-field check): no frame is sent and
+/// `client.state` reports `frames_held` until frames flow again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameHold {
+    /// `client.state.frames_held`: passwordField, secureInput, axDenied,
+    /// axTimeout, webAreaDeep or unknownFocus.
+    pub reason: String,
+    /// What the overlay says meanwhile, e.g. "Paused: password field focused".
+    pub message: String,
+}
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -31,6 +50,16 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Checked by the session right before every `grab`: `Some` holds this
+    /// frame (nothing is grabbed or sent). Default: frames always flow.
+    fn hold(&mut self, _display: u32, _plan: &CapturePlan) -> Option<FrameHold> {
+        None
+    }
+    /// Password fields last seen on screen, `[x, y, w, h]` in global points
+    /// (blacked out of frames; drawings must not cover them).
+    fn password_rects(&self) -> Vec<[f64; 4]> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +110,46 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+    /// Called once at the start of every brain command, before anything
+    /// else runs for it, so one-shot state (a verified Background select-all)
+    /// never outlives the command right after the one that made it.
+    fn begin_command(&mut self) {}
+    /// `open "target"`, after the mode gate. `private` is the bound app's
+    /// name in Private mode. Returns the `observed` value. The default opens
+    /// nothing: it plans in dry-run and refuses to act.
+    fn open(&mut self, target: &str, mode: Mode, private: Option<&str>) -> Result<Value, String> {
+        default_open(target, mode, private)
+    }
+    /// `copy X Y W H`: put the brain's PNG on the clipboard (or validate and
+    /// plan it in dry-run). Returns the `observed` value (`via: clipboard` or
+    /// `via: dry-run`).
+    fn copy(&mut self, _image: &CommandImage, mode: Mode) -> Result<Value, String> {
+        if mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": ["copy"] }));
+        }
+        Err(NO_COPY.into())
+    }
+    /// The pointer in global points, for a `client.state` the session sends
+    /// on its own (a frame hold starting or ending). None: not known.
+    fn pointer(&self) -> Option<Point> {
+        None
+    }
+}
+
+/// `open` without a launcher: a Private session opens only its own app
+/// (`Notepad` is `notepad.exe`); dry-run plans it; acting says the client
+/// cannot, instead of acknowledging it.
+pub fn default_open(target: &str, mode: Mode, private: Option<&str>) -> Result<Value, String> {
+    let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
+    if let Some(bound) = private
+        && app(target) != app(bound)
+    {
+        return Err("off_target_app".into());
+    }
+    if mode == Mode::DryRun {
+        return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+    }
+    Err(NO_OPEN.into())
 }
 
 /// Every OS seam a client needs, boxed so the session is OS-neutral.

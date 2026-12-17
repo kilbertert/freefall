@@ -1,6 +1,5 @@
 //! The brain's side of the wire: every client-to-brain payload with every
-//! field of its schema, and the brain-to-client payloads the client crates
-//! do not decode yet. Rust brain phase 1.
+//! field of its schema, and brain-to-client encoding. Rust brain phase 1.
 //!
 //! Received payloads reject unknown fields, as the schema does
 //! (`additionalProperties: false`). `clients/protocol/tests/spec.rs` decodes
@@ -10,34 +9,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN, Envelope, Mode, NackScope, ev};
+pub use crate::{
+    AnswerInsert, AxElement, AxFocus, Capture, ClockReport, ConfirmReply, DisplayInfo as Display, DrawBy, DrawEvent,
+    DrawKind, Empty, InkDraw, InkShape, InputAudioEnd, InputNack, InputTextAppend, LiveActivity, LiveStart, LiveState,
+    LiveTranscript, MemorySet, Platform, Point, Routine, RoutineAction, RoutinePlan, RoutineStep, RoutinesSet,
+    SafetyEvent, SafetyOutcome, SafetyTarget, Speaker, TaskAction, TaskId,
+};
+use crate::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN, Envelope, Mode, ev};
 
 // ------------------------------------------------------------------ client -> brain
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Platform {
-    Macos,
-    Windows,
-    Linux,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Capture {
-    Screen,
-    App,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Display {
-    pub id: u32,
-    pub width_pt: f64,
-    pub height_pt: f64,
-    pub scale: f64,
-    pub origin: [f64; 2],
-}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -76,26 +56,6 @@ pub struct SessionCreate {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct InputTextAppend {
-    pub text: String,
-    /// A History replay: the task starts with origin model, never remembered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay: Option<bool>,
-    /// The explicit Run button: the text names a routine, never a new prompt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routine_only: Option<bool>,
-    /// The Mac app's on-device transcript of a push to talk the brain could
-    /// not transcribe: handled as speech.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spoken: Option<bool>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Empty {}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct CommandResult {
     pub cmd_id: String,
     pub ok: bool,
@@ -110,54 +70,6 @@ pub struct CommandResult {
 #[serde(deny_unknown_fields)]
 pub struct CommandResults {
     pub results: Vec<CommandResult>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct InputNack {
-    pub scope: NackScope,
-    pub cmd_ids: Vec<String>,
-    pub released: Vec<String>,
-}
-
-/// A task id: the brain's own integer, or a string a client echoes back.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum TaskId {
-    Int(i64),
-    Str(String),
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct TaskAction {
-    pub task_id: TaskId,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ConfirmReply {
-    pub confirm_id: String,
-    pub approved: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Point {
-    pub x: f64,
-    pub y: f64,
-}
-
-/// The focused element of the target app: what Space or Return would press.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct AxFocus {
-    pub role: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_cmd: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -209,52 +121,6 @@ pub struct FrameMeta {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct LiveStart {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    /// Spoken replies are opt-in: anything but true keeps the voice silent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speak: Option<bool>,
-}
-
-/// One row of the accessibility table. Role and names are untrusted app text.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
-#[serde(deny_unknown_fields)]
-pub struct AxElement {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub n: Option<u32>,
-    pub role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placeholder: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub help: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ancestor: Option<String>,
-    /// Title and text of the dialog, sheet or alert around the element.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dialog: Option<String>,
-    /// The open menu, popover, sheet or dialog the element sits in, on top
-    /// of the app ("menu", "popover", "sheet" or "dialog"); listed first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layer: Option<String>,
-    pub x: i64,
-    pub y: i64,
-    pub w: i64,
-    pub h: i64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct AxElements {
     pub table: String,
     pub frame_seq: u64,
@@ -280,95 +146,12 @@ pub struct AxResult {
     pub frame: Option<[u32; 2]>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct MemorySet {
-    pub text: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum RoutineAction {
-    Press,
-    Focus,
-    Type,
-    Plan,
-}
-
-/// One routine step. Which fields an action needs (role and label, and word
-/// for type) is checked where the brain builds the routine catalog.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct RoutineStep {
-    pub action: RoutineAction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub word: Option<u32>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct RoutinePlan {
-    pub request: String,
-    pub target: String,
-    pub steps: Vec<RoutineStep>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Routine {
-    pub name: String,
-    pub plan: RoutinePlan,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct RoutinesSet {
-    pub routines: Vec<Routine>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct AnswerInsert {
-    pub text: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum DrawKind {
-    Cleared,
-    Dismissed,
-    Moved,
-    Paused,
-    Resumed,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum DrawBy {
-    User,
-    Client,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct DrawEvent {
-    pub kind: DrawKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ids: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<DrawBy>,
-}
-
 /// A decoded client event, as the brain receives it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientEvent {
     SessionCreate(SessionCreate),
     InputTextAppend(InputTextAppend),
-    InputAudioEnd,
+    InputAudioEnd(InputAudioEnd),
     CommandResults(CommandResults),
     InputNack(InputNack),
     TaskActivate(TaskAction),
@@ -406,7 +189,7 @@ impl ClientEvent {
         Ok(match kind {
             ev::SESSION_CREATE => ClientEvent::SessionCreate(d(kind, data)?),
             ev::INPUT_TEXT_APPEND => ClientEvent::InputTextAppend(d(kind, data)?),
-            ev::INPUT_AUDIO_END => d::<Empty>(kind, data).map(|_| ClientEvent::InputAudioEnd)?,
+            ev::INPUT_AUDIO_END => ClientEvent::InputAudioEnd(d(kind, data)?),
             ev::COMMAND_RESULTS => ClientEvent::CommandResults(d(kind, data)?),
             ev::INPUT_NACK => ClientEvent::InputNack(d(kind, data)?),
             ev::TASK_ACTIVATE => ClientEvent::TaskActivate(d(kind, data)?),
@@ -433,7 +216,7 @@ impl ClientEvent {
         match self {
             ClientEvent::SessionCreate(_) => ev::SESSION_CREATE,
             ClientEvent::InputTextAppend(_) => ev::INPUT_TEXT_APPEND,
-            ClientEvent::InputAudioEnd => ev::INPUT_AUDIO_END,
+            ClientEvent::InputAudioEnd(_) => ev::INPUT_AUDIO_END,
             ClientEvent::CommandResults(_) => ev::COMMAND_RESULTS,
             ClientEvent::InputNack(_) => ev::INPUT_NACK,
             ClientEvent::TaskActivate(_) => ev::TASK_ACTIVATE,
@@ -472,128 +255,6 @@ impl Incoming {
 }
 
 // ------------------------------------------------------------------ brain -> client
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SafetyOutcome {
-    Allow,
-    Confirm,
-    Block,
-}
-
-/// `computer.safety.started` and `computer.safety.finished`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SafetyEvent {
-    pub cmd_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub risk: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<SafetyOutcome>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// Only on `computer.safety.started` for a line that acts at a point:
-    /// where it will act, in pixels of frame `frame_seq` (feedback only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<SafetyTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frame_seq: Option<u32>,
-    /// Only on a second `computer.safety.finished` for a line that sent a
-    /// target but was not sent after all: the overlay goes back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub withdrawn: Option<bool>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SafetyTarget {
-    pub x: f64,
-    pub y: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display: Option<u32>,
-}
-
-/// Latency of one command, in milliseconds per stage.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ClockReport {
-    pub cmd_id: String,
-    #[serde(default)]
-    pub obs: Option<f64>,
-    #[serde(default)]
-    pub net: Option<f64>,
-    #[serde(default)]
-    pub inf: Option<f64>,
-    #[serde(default)]
-    pub line: Option<f64>,
-    #[serde(default)]
-    pub disp: Option<f64>,
-    #[serde(default)]
-    pub app: Option<f64>,
-    #[serde(default)]
-    pub fb: Option<f64>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum InkShape {
-    Circle,
-    Rect,
-    Arrow,
-    Line,
-    Text,
-    Clear,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct InkDraw {
-    pub shape: InkShape,
-    pub params: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl_ms: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LiveState {
-    pub on: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fps: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_rate: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Speaker {
-    User,
-    Agent,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LiveTranscript {
-    pub role: Speaker,
-    pub text: String,
-    #[serde(rename = "final", default, skip_serializing_if = "Option::is_none")]
-    pub is_final: Option<bool>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LiveActivity {
-    pub who: Speaker,
-    pub active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interrupted: Option<bool>,
-}
 
 /// One brain envelope as JSON text: brain frames always carry id, session and ts.
 pub fn encode_brain(kind: &str, id: &str, session: &str, ts: f64, data: &impl Serialize) -> Result<String, String> {

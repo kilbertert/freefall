@@ -1,0 +1,2402 @@
+//! Pure-Rust anti-aliased premultiplied RGBA canvas, proportional vector-stroke
+//! typography, Companion Buddy / Pill / Bubble / Ink renderers, demo showcases,
+//! and minimal RFC-compliant PNG encoder (zero external crates).
+//!
+//! Renders both the live 60 Hz Win32 `UpdateLayeredWindow` premultiplied BGRA
+//! surface and headless `--shot overlay` / `overlay-demo` PNG previews in Light
+//! and Dark themes.
+
+use std::f64::consts::PI;
+use std::io;
+use std::path::Path;
+
+use super::flight::{Point, Rect, Size};
+use super::model::{Bubble, BubbleStyle, BuddyModel, Confirm, Ink, InkShape, PillLayout, Ripple};
+use super::theme::{
+    AccessibilitySettings, BuddyState, ColorScheme, FloatingSurfaceStyle, Rgba, buddy, gradient, palette, radius,
+    typography::{self, FontWeight, TypeStyle},
+};
+
+// ---------------------------------------------------------------------------
+// Premultiplied RGBA Canvas
+// ---------------------------------------------------------------------------
+
+/// Anti-aliased premultiplied RGBA raster canvas in logical DIP coordinates
+/// scaled by `scale` (`1.0` at 96 DPI, `2.0` at 192 DPI / retina).
+#[derive(Debug, Clone)]
+pub struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    pub logical_width: f64,
+    pub logical_height: f64,
+    pub scale: f64,
+    /// Premultiplied RGBA bytes (`width * height * 4`).
+    pub pixels: Vec<u8>,
+    clip_rects: Option<Vec<Rect>>,
+}
+
+impl Canvas {
+    pub fn new(logical_width: u32, logical_height: u32, scale: f64) -> Self {
+        let scale = scale.max(0.5);
+        let width = ((logical_width as f64) * scale).round().max(1.0) as u32;
+        let height = ((logical_height as f64) * scale).round().max(1.0) as u32;
+        Self {
+            width,
+            height,
+            logical_width: logical_width as f64,
+            logical_height: logical_height as f64,
+            scale,
+            pixels: vec![0u8; (width as usize) * (height as usize) * 4],
+            clip_rects: None,
+        }
+    }
+
+    /// Create a canvas sized to exact physical pixels `(width, height)` with DPI `scale`.
+    pub fn with_physical_size(width: u32, height: u32, scale: f64) -> Self {
+        let scale = scale.max(0.5);
+        let w = width.max(1);
+        let h = height.max(1);
+        Self {
+            width: w,
+            height: h,
+            logical_width: w as f64 / scale,
+            logical_height: h as f64 / scale,
+            scale,
+            pixels: vec![0u8; (w as usize) * (h as usize) * 4],
+            clip_rects: None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pixels.fill(0);
+    }
+
+    pub fn set_clip(&mut self, rects: Option<Vec<Rect>>) {
+        self.clip_rects = rects;
+    }
+
+    fn is_clipped_out(&self, lx: f64, ly: f64) -> bool {
+        let Some(rects) = &self.clip_rects else {
+            return false;
+        };
+        let p = Point::new(lx, ly);
+        !rects.iter().any(|r| r.contains(p))
+    }
+
+    /// Porter-Duff source-over composite of straight `color` with AA `coverage` in `0..=1`.
+    #[inline]
+    pub fn blend_pixel(&mut self, px: i32, py: i32, color: Rgba, coverage: f32) {
+        if px < 0 || py < 0 || px >= self.width as i32 || py >= self.height as i32 {
+            return;
+        }
+        let sa = (color.a * coverage).clamp(0.0, 1.0);
+        if sa <= 0.0005 {
+            return;
+        }
+        if self.clip_rects.is_some() {
+            let lx = (px as f64 + 0.5) / self.scale;
+            let ly = (py as f64 + 0.5) / self.scale;
+            if self.is_clipped_out(lx, ly) {
+                return;
+            }
+        }
+        let idx = ((py as usize) * (self.width as usize) + (px as usize)) * 4;
+        let inv = 1.0 - sa;
+        let sr = (color.r as f32) * sa;
+        let sg = (color.g as f32) * sa;
+        let sb = (color.b as f32) * sa;
+        let dr = self.pixels[idx] as f32;
+        let dg = self.pixels[idx + 1] as f32;
+        let db = self.pixels[idx + 2] as f32;
+        let da = self.pixels[idx + 3] as f32;
+        self.pixels[idx] = (sr + dr * inv).round().clamp(0.0, 255.0) as u8;
+        self.pixels[idx + 1] = (sg + dg * inv).round().clamp(0.0, 255.0) as u8;
+        self.pixels[idx + 2] = (sb + db * inv).round().clamp(0.0, 255.0) as u8;
+        self.pixels[idx + 3] = (sa * 255.0 + da * inv).round().clamp(0.0, 255.0) as u8;
+    }
+
+    /// Fill the entire canvas with a solid opaque or translucent colour.
+    pub fn fill_solid(&mut self, color: Rgba) {
+        let px = color.to_premul_rgba();
+        for chunk in self.pixels.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&px);
+        }
+    }
+
+    /// Fill a logical rect with a vertical multi-stop gradient.
+    pub fn fill_vertical_gradient(&mut self, rect: Rect, stops: &[Rgba]) {
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, 0.0);
+        let h = rect.height.max(1.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            let t = ((ly - rect.y) / h) as f32;
+            let c = gradient::sample(stops, t);
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                if lx >= rect.x && lx <= rect.max_x() && ly >= rect.y && ly <= rect.max_y() {
+                    self.blend_pixel(px, py, c, 1.0);
+                }
+            }
+        }
+    }
+
+    /// Convert premultiplied RGBA into premultiplied BGRA for Win32 `UpdateLayeredWindow`.
+    pub fn to_premul_bgra(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixels.len());
+        for px in self.pixels.chunks_exact(4) {
+            out.push(px[2]);
+            out.push(px[1]);
+            out.push(px[0]);
+            out.push(px[3]);
+        }
+        out
+    }
+
+    /// Write premultiplied BGRA directly into a Win32 DIB buffer of matching length.
+    pub fn write_premul_bgra_into(&self, dst: &mut [u8]) {
+        let n = self.pixels.len().min(dst.len()) & !3;
+        for (src, out) in self.pixels[..n].chunks_exact(4).zip(dst[..n].chunks_exact_mut(4)) {
+            out[0] = src[2];
+            out[1] = src[1];
+            out[2] = src[0];
+            out[3] = src[3];
+        }
+    }
+
+    /// Convert premultiplied RGBA into straight RGBA for PNG encoding.
+    pub fn to_straight_rgba(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixels.len());
+        for px in self.pixels.chunks_exact(4) {
+            let a = px[3];
+            if a == 0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                out.extend_from_slice(px);
+            } else {
+                let inv = 255.0 / (a as f32);
+                out.push(((px[0] as f32) * inv).round().clamp(0.0, 255.0) as u8);
+                out.push(((px[1] as f32) * inv).round().clamp(0.0, 255.0) as u8);
+                out.push(((px[2] as f32) * inv).round().clamp(0.0, 255.0) as u8);
+                out.push(a);
+            }
+        }
+        out
+    }
+
+    fn pixel_bounds(&self, rect: Rect, pad: f64) -> (i32, i32, i32, i32) {
+        let x0 = (((rect.x - pad) * self.scale).floor() as i32).clamp(0, self.width as i32);
+        let y0 = (((rect.y - pad) * self.scale).floor() as i32).clamp(0, self.height as i32);
+        let x1 = (((rect.max_x() + pad) * self.scale).ceil() as i32).clamp(0, self.width as i32);
+        let y1 = (((rect.max_y() + pad) * self.scale).ceil() as i32).clamp(0, self.height as i32);
+        (x0, y0, x1, y1)
+    }
+
+    /// Blit another canvas onto `self` at logical `(dx, dy)` (same scale).
+    pub fn blit(&mut self, src: &Canvas, dx: f64, dy: f64) {
+        let ox = (dx * self.scale).round() as i32;
+        let oy = (dy * self.scale).round() as i32;
+        for sy in 0..src.height as i32 {
+            let ty = oy + sy;
+            if ty < 0 || ty >= self.height as i32 {
+                continue;
+            }
+            for sx in 0..src.width as i32 {
+                let tx = ox + sx;
+                if tx < 0 || tx >= self.width as i32 {
+                    continue;
+                }
+                let sidx = ((sy as usize) * (src.width as usize) + (sx as usize)) * 4;
+                let sa = src.pixels[sidx + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let didx = ((ty as usize) * (self.width as usize) + (tx as usize)) * 4;
+                let inv = 1.0 - (sa as f32 / 255.0);
+                for c in 0..4 {
+                    let v = src.pixels[sidx + c] as f32 + (self.pixels[didx + c] as f32) * inv;
+                    self.pixels[didx + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Analytical SDF anti-aliased primitives
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    fn aa_cov(&self, sdf_logical: f64) -> f32 {
+        (0.5 - sdf_logical * self.scale).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn fill_rounded_rect(&mut self, rect: Rect, corner_r: f64, color: Rgba) {
+        let r = corner_r.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let d = sdf_rounded_rect(Point::new(lx, ly), rect, r);
+                let cov = self.aa_cov(d);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_rounded_rect(&mut self, rect: Rect, corner_r: f64, stroke_w: f64, color: Rgba) {
+        let r = corner_r.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+        let half = stroke_w * 0.5;
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, half + 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let d = sdf_rounded_rect(Point::new(lx, ly), rect, r).abs() - half;
+                let cov = self.aa_cov(d);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Dashed rounded rectangle stroke (`[dash_on, dash_off]`, e.g. `[6, 4]` for legacy Ink `rect`).
+    pub fn stroke_dashed_rounded_rect(
+        &mut self,
+        rect: Rect,
+        corner_r: f64,
+        stroke_w: f64,
+        dash_on: f64,
+        dash_off: f64,
+        color: Rgba,
+    ) {
+        let r = corner_r.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+        let half = stroke_w * 0.5;
+        let period = (dash_on + dash_off).max(1.0);
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, half + 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let p = Point::new(lx, ly);
+                let d = sdf_rounded_rect(p, rect, r).abs() - half;
+                let cov = self.aa_cov(d);
+                if cov <= 0.0 {
+                    continue;
+                }
+                // Perimeter coordinate along the nearest edge.
+                let dx_top = (ly - rect.y).abs();
+                let dx_bot = (ly - rect.max_y()).abs();
+                let dx_left = (lx - rect.x).abs();
+                let dx_right = (lx - rect.max_x()).abs();
+                let perim = if dx_top.min(dx_bot) <= dx_left.min(dx_right) {
+                    lx - rect.x
+                } else {
+                    ly - rect.y
+                };
+                if perim.rem_euclid(period) <= dash_on {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    pub fn draw_rounded_shadow(&mut self, rect: Rect, corner_r: f64, color: Rgba, blur_r: f64, y_offset: f64) {
+        if color.a <= 0.001 || blur_r <= 0.0 {
+            return;
+        }
+        let shifted = rect.offset_by(0.0, y_offset);
+        let r = corner_r.min(shifted.width * 0.5).min(shifted.height * 0.5).max(0.0);
+        let pad = blur_r * 2.2 + 2.0;
+        let (x0, y0, x1, y1) = self.pixel_bounds(shifted, pad);
+        let sigma = (blur_r * 0.72).max(0.5);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let d = sdf_rounded_rect(Point::new(lx, ly), shifted, r);
+                let falloff = if d <= 0.0 {
+                    1.0
+                } else {
+                    let t = d / sigma;
+                    (-0.5 * t * t).exp()
+                };
+                if falloff > 0.004 {
+                    self.blend_pixel(px, py, color, falloff as f32);
+                }
+            }
+        }
+    }
+
+    pub fn fill_circle(&mut self, center: Point, radius_pt: f64, color: Rgba) {
+        let rect = Rect::new(
+            center.x - radius_pt,
+            center.y - radius_pt,
+            radius_pt * 2.0,
+            radius_pt * 2.0,
+        );
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let d = (lx - center.x).hypot(ly - center.y) - radius_pt;
+                let cov = self.aa_cov(d);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_circle(&mut self, center: Point, radius_pt: f64, stroke_w: f64, color: Rgba) {
+        let half = stroke_w * 0.5;
+        let rect = Rect::new(
+            center.x - radius_pt,
+            center.y - radius_pt,
+            radius_pt * 2.0,
+            radius_pt * 2.0,
+        );
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, half + 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let d = ((lx - center.x).hypot(ly - center.y) - radius_pt).abs() - half;
+                let cov = self.aa_cov(d);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Stroke a circular arc clockwise from `-90 deg` (12 o'clock) by `fraction` of `2*pi`,
+    /// with rounded caps (used for the `ConfirmPill` countdown ring).
+    pub fn stroke_arc_top_cw(&mut self, center: Point, radius_pt: f64, stroke_w: f64, fraction: f64, color: Rgba) {
+        let frac = fraction.clamp(0.0, 1.0);
+        if frac <= 0.001 {
+            return;
+        }
+        if frac >= 0.999 {
+            self.stroke_circle(center, radius_pt, stroke_w, color);
+            return;
+        }
+        let half = stroke_w * 0.5;
+        let sweep = frac * 2.0 * PI;
+        let start_ang = -PI * 0.5;
+        let end_ang = start_ang + sweep;
+        let p_start = Point::new(
+            center.x + radius_pt * start_ang.cos(),
+            center.y + radius_pt * start_ang.sin(),
+        );
+        let p_end = Point::new(
+            center.x + radius_pt * end_ang.cos(),
+            center.y + radius_pt * end_ang.sin(),
+        );
+        let rect = Rect::new(
+            center.x - radius_pt,
+            center.y - radius_pt,
+            radius_pt * 2.0,
+            radius_pt * 2.0,
+        );
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, half + 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let p = Point::new(lx, ly);
+                let ang = (ly - center.y).atan2(lx - center.x);
+                let delta = (ang - start_ang).rem_euclid(2.0 * PI);
+                let d = if delta <= sweep {
+                    ((lx - center.x).hypot(ly - center.y) - radius_pt).abs() - half
+                } else {
+                    p.distance(p_start).min(p.distance(p_end)) - half
+                };
+                let cov = self.aa_cov(d);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_ellipse(&mut self, rect: Rect, stroke_w: f64, color: Rgba) {
+        let rx = (rect.width * 0.5).max(0.5);
+        let ry = (rect.height * 0.5).max(0.5);
+        let cx = rect.mid_x();
+        let cy = rect.mid_y();
+        let half = stroke_w * 0.5;
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, half + 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let nx = (lx - cx) / rx;
+                let ny = (ly - cy) / ry;
+                let k0 = nx.hypot(ny);
+                if k0 <= 1e-6 {
+                    continue;
+                }
+                let k1 = (nx / rx).hypot(ny / ry);
+                let d = (k0 * (k0 - 1.0) / k1.max(1e-6)).abs() - half;
+                let cov = self.aa_cov(d);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Draw an anti-aliased line segment with rounded caps.
+    pub fn stroke_line(&mut self, a: Point, b: Point, stroke_w: f64, color: Rgba) {
+        let half = stroke_w * 0.5;
+        let min_x = a.x.min(b.x);
+        let min_y = a.y.min(b.y);
+        let rect = Rect::new(
+            min_x,
+            min_y,
+            (a.x.max(b.x) - min_x).max(0.1),
+            (a.y.max(b.y) - min_y).max(0.1),
+        );
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, half + 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let d = dist_to_segment(Point::new(lx, ly), a, b) - half;
+                let cov = self.aa_cov(d);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    pub fn fill_triangle(&mut self, a: Point, b: Point, c: Point, color: Rgba) {
+        let min_x = a.x.min(b.x).min(c.x);
+        let max_x = a.x.max(b.x).max(c.x);
+        let min_y = a.y.min(b.y).min(c.y);
+        let max_y = a.y.max(b.y).max(c.y);
+        let rect = Rect::new(min_x, min_y, (max_x - min_x).max(0.1), (max_y - min_y).max(0.1));
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, 2.0);
+        for py in y0..y1 {
+            let ly = (py as f64 + 0.5) / self.scale;
+            for px in x0..x1 {
+                let lx = (px as f64 + 0.5) / self.scale;
+                let p = Point::new(lx, ly);
+                let dist = dist_to_segment(p, a, b)
+                    .min(dist_to_segment(p, b, c))
+                    .min(dist_to_segment(p, c, a));
+                let sdf = if point_in_triangle(p, a, b, c) { -dist } else { dist };
+                let cov = self.aa_cov(sdf);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Floating surface (capsule or rounded rect) matching `Theme.FloatingSurface`.
+    pub fn draw_floating_surface(
+        &mut self,
+        rect: Rect,
+        corner_r: f64,
+        scheme: ColorScheme,
+        a11y: AccessibilitySettings,
+    ) {
+        let style = FloatingSurfaceStyle::resolve(scheme, a11y);
+        for (sc, sr, sy) in style.shadows {
+            self.draw_rounded_shadow(rect, corner_r, sc, sr, sy);
+        }
+        // Subtle frosted base beneath materialTint when not solid.
+        if !style.solid {
+            let frost = match scheme {
+                ColorScheme::Light => Rgba::hex(0xF6F7FA, 0.58),
+                ColorScheme::Dark => Rgba::hex(0x161820, 0.64),
+            };
+            self.fill_rounded_rect(rect, corner_r, frost);
+        }
+        self.fill_rounded_rect(rect, corner_r, style.fill);
+        self.stroke_rounded_rect(rect, corner_r, style.border_width, style.border_color);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analytical SDF Geometry Helpers
+// ---------------------------------------------------------------------------
+
+fn sdf_rounded_rect(p: Point, rect: Rect, r: f64) -> f64 {
+    let cx = rect.mid_x();
+    let cy = rect.mid_y();
+    let hx = rect.width * 0.5 - r;
+    let hy = rect.height * 0.5 - r;
+    let qx = (p.x - cx).abs() - hx;
+    let qy = (p.y - cy).abs() - hy;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn dist_to_segment(p: Point, a: Point, b: Point) -> f64 {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let len2 = abx * abx + aby * aby;
+    if len2 <= 1e-12 {
+        return p.distance(a);
+    }
+    let t = (((p.x - a.x) * abx + (p.y - a.y) * aby) / len2).clamp(0.0, 1.0);
+    let proj = Point::new(a.x + abx * t, a.y + aby * t);
+    p.distance(proj)
+}
+
+fn point_in_triangle(p: Point, a: Point, b: Point, c: Point) -> bool {
+    fn cross(o: Point, u: Point, v: Point) -> f64 {
+        (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x)
+    }
+    let d1 = cross(p, a, b);
+    let d2 = cross(p, b, c);
+    let d3 = cross(p, c, a);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+/// Exact signed distance function of `DropShape` in its canonical `28 x 28` box:
+/// circle `(16, 16, r=9)` union tangent cone to tip `(3, 3)`.
+pub fn sdf_drop_canonical(p: Point) -> f64 {
+    let tip = Point::new(buddy::TIP.0, buddy::TIP.1);
+    let center = Point::new(buddy::BODY_CENTER.0, buddy::BODY_CENTER.1);
+    let t_upper = Point::new(buddy::TANGENT_UPPER.0, buddy::TANGENT_UPPER.1);
+    let t_lower = Point::new(buddy::TANGENT_LOWER.0, buddy::TANGENT_LOWER.1);
+    let r = buddy::BODY_RADIUS;
+
+    let d_center = p.distance(center);
+    let inside = d_center <= r || point_in_triangle(p, tip, t_upper, t_lower);
+
+    let d_seg1 = dist_to_segment(p, tip, t_upper);
+    let d_seg2 = dist_to_segment(p, tip, t_lower);
+
+    let a0 = (t_upper.y - center.y).atan2(t_upper.x - center.x);
+    let a1 = (t_lower.y - center.y).atan2(t_lower.x - center.x);
+    let ang = (p.y - center.y).atan2(p.x - center.x);
+    let d_arc = if ang >= a0 && ang <= a1 {
+        (d_center - r).abs()
+    } else {
+        p.distance(t_upper).min(p.distance(t_lower))
+    };
+
+    let boundary_dist = d_seg1.min(d_seg2).min(d_arc);
+    if inside { -boundary_dist } else { boundary_dist }
+}
+
+/// Signed distance for `BubbleShape`: rounded rect + smooth triangular-bezier tail.
+fn sdf_bubble(p: Point, body_rect: Rect, corner_r: f64, tail_on_left: bool) -> f64 {
+    let d_body = sdf_rounded_rect(p, body_rect, corner_r);
+    let cy = body_rect.mid_y();
+    let tail = Bubble::TAIL_LENGTH;
+    let (tip, top, bot) = if tail_on_left {
+        (
+            Point::new(body_rect.x - tail, cy),
+            Point::new(body_rect.x + 1.5, cy - 5.2),
+            Point::new(body_rect.x + 1.5, cy + 5.2),
+        )
+    } else {
+        (
+            Point::new(body_rect.max_x() + tail, cy),
+            Point::new(body_rect.max_x() - 1.5, cy - 5.2),
+            Point::new(body_rect.max_x() - 1.5, cy + 5.2),
+        )
+    };
+    let tri_dist = dist_to_segment(p, tip, top)
+        .min(dist_to_segment(p, tip, bot))
+        .min(dist_to_segment(p, top, bot));
+    let d_tail = if point_in_triangle(p, tip, top, bot) {
+        -tri_dist
+    } else {
+        tri_dist
+    };
+    d_body.min(d_tail)
+}
+
+// ---------------------------------------------------------------------------
+// Proportional Anti-Aliased Vector-Stroke Font
+// ---------------------------------------------------------------------------
+
+struct Glyph {
+    advance: f64,
+    /// Polylines in normalized `(x in 0..advance, y in 0..1)` em-box coordinates
+    /// (cap top = `0.10`, x-height = `0.36`, baseline = `0.80`, descender = `0.98`).
+    strokes: &'static [&'static [(f64, f64)]],
+}
+
+fn glyph_for(ch: char) -> Glyph {
+    match ch {
+        ' ' => Glyph {
+            advance: 0.30,
+            strokes: &[],
+        },
+        '!' => Glyph {
+            advance: 0.28,
+            strokes: &[&[(0.14, 0.10), (0.14, 0.58)], &[(0.14, 0.74), (0.14, 0.79)]],
+        },
+        '"' => Glyph {
+            advance: 0.38,
+            strokes: &[&[(0.12, 0.10), (0.12, 0.28)], &[(0.26, 0.10), (0.26, 0.28)]],
+        },
+        '\'' | '’' => Glyph {
+            advance: 0.22,
+            strokes: &[&[(0.12, 0.10), (0.10, 0.28)]],
+        },
+        '(' => Glyph {
+            advance: 0.32,
+            strokes: &[&[(0.22, 0.08), (0.12, 0.30), (0.10, 0.50), (0.12, 0.70), (0.22, 0.90)]],
+        },
+        ')' => Glyph {
+            advance: 0.32,
+            strokes: &[&[(0.10, 0.08), (0.20, 0.30), (0.22, 0.50), (0.20, 0.70), (0.10, 0.90)]],
+        },
+        ',' => Glyph {
+            advance: 0.26,
+            strokes: &[&[(0.14, 0.74), (0.10, 0.90)]],
+        },
+        '-' => Glyph {
+            advance: 0.40,
+            strokes: &[&[(0.08, 0.52), (0.32, 0.52)]],
+        },
+        '.' => Glyph {
+            advance: 0.24,
+            strokes: &[&[(0.12, 0.75), (0.12, 0.79)]],
+        },
+        '…' => Glyph {
+            advance: 0.68,
+            strokes: &[
+                &[(0.12, 0.76), (0.12, 0.79)],
+                &[(0.34, 0.76), (0.34, 0.79)],
+                &[(0.56, 0.76), (0.56, 0.79)],
+            ],
+        },
+        '/' => Glyph {
+            advance: 0.44,
+            strokes: &[&[(0.34, 0.10), (0.10, 0.84)]],
+        },
+        ':' => Glyph {
+            advance: 0.26,
+            strokes: &[&[(0.13, 0.38), (0.13, 0.42)], &[(0.13, 0.75), (0.13, 0.79)]],
+        },
+        ';' => Glyph {
+            advance: 0.26,
+            strokes: &[&[(0.13, 0.38), (0.13, 0.42)], &[(0.14, 0.74), (0.10, 0.90)]],
+        },
+        '?' => Glyph {
+            advance: 0.50,
+            strokes: &[
+                &[
+                    (0.10, 0.24),
+                    (0.16, 0.12),
+                    (0.32, 0.10),
+                    (0.42, 0.20),
+                    (0.40, 0.34),
+                    (0.25, 0.46),
+                    (0.25, 0.58),
+                ],
+                &[(0.25, 0.75), (0.25, 0.79)],
+            ],
+        },
+        '0' => Glyph {
+            advance: 0.56,
+            strokes: &[&[
+                (0.28, 0.10),
+                (0.14, 0.18),
+                (0.10, 0.45),
+                (0.14, 0.72),
+                (0.28, 0.80),
+                (0.42, 0.72),
+                (0.46, 0.45),
+                (0.42, 0.18),
+                (0.28, 0.10),
+            ]],
+        },
+        '1' => Glyph {
+            advance: 0.46,
+            strokes: &[
+                &[(0.12, 0.24), (0.26, 0.10), (0.26, 0.80)],
+                &[(0.12, 0.80), (0.38, 0.80)],
+            ],
+        },
+        '2' => Glyph {
+            advance: 0.54,
+            strokes: &[&[
+                (0.10, 0.24),
+                (0.18, 0.12),
+                (0.34, 0.10),
+                (0.44, 0.20),
+                (0.44, 0.34),
+                (0.10, 0.80),
+                (0.46, 0.80),
+            ]],
+        },
+        '3' => Glyph {
+            advance: 0.54,
+            strokes: &[&[
+                (0.10, 0.20),
+                (0.20, 0.10),
+                (0.36, 0.10),
+                (0.44, 0.22),
+                (0.40, 0.38),
+                (0.24, 0.44),
+                (0.42, 0.50),
+                (0.46, 0.66),
+                (0.36, 0.80),
+                (0.18, 0.80),
+                (0.08, 0.70),
+            ]],
+        },
+        '4' => Glyph {
+            advance: 0.56,
+            strokes: &[&[(0.38, 0.80), (0.38, 0.10), (0.08, 0.58), (0.48, 0.58)]],
+        },
+        '5' => Glyph {
+            advance: 0.54,
+            strokes: &[&[
+                (0.42, 0.10),
+                (0.14, 0.10),
+                (0.12, 0.42),
+                (0.28, 0.38),
+                (0.42, 0.46),
+                (0.46, 0.62),
+                (0.38, 0.78),
+                (0.22, 0.80),
+                (0.10, 0.72),
+            ]],
+        },
+        '6' => Glyph {
+            advance: 0.54,
+            strokes: &[&[
+                (0.42, 0.18),
+                (0.30, 0.10),
+                (0.16, 0.18),
+                (0.10, 0.46),
+                (0.14, 0.72),
+                (0.28, 0.80),
+                (0.42, 0.72),
+                (0.44, 0.54),
+                (0.34, 0.42),
+                (0.16, 0.44),
+                (0.10, 0.54),
+            ]],
+        },
+        '7' => Glyph {
+            advance: 0.52,
+            strokes: &[&[(0.08, 0.10), (0.44, 0.10), (0.20, 0.80)]],
+        },
+        '8' => Glyph {
+            advance: 0.54,
+            strokes: &[
+                &[
+                    (0.27, 0.44),
+                    (0.14, 0.36),
+                    (0.12, 0.22),
+                    (0.20, 0.10),
+                    (0.34, 0.10),
+                    (0.42, 0.22),
+                    (0.40, 0.36),
+                    (0.27, 0.44),
+                ],
+                &[
+                    (0.27, 0.44),
+                    (0.12, 0.52),
+                    (0.10, 0.68),
+                    (0.18, 0.80),
+                    (0.36, 0.80),
+                    (0.44, 0.68),
+                    (0.42, 0.52),
+                    (0.27, 0.44),
+                ],
+            ],
+        },
+        '9' => Glyph {
+            advance: 0.54,
+            strokes: &[&[
+                (0.12, 0.72),
+                (0.24, 0.80),
+                (0.38, 0.72),
+                (0.44, 0.44),
+                (0.40, 0.18),
+                (0.26, 0.10),
+                (0.12, 0.20),
+                (0.10, 0.36),
+                (0.20, 0.48),
+                (0.38, 0.46),
+                (0.44, 0.36),
+            ]],
+        },
+        'A' => Glyph {
+            advance: 0.62,
+            strokes: &[
+                &[(0.08, 0.80), (0.31, 0.10), (0.54, 0.80)],
+                &[(0.16, 0.56), (0.46, 0.56)],
+            ],
+        },
+        'B' => Glyph {
+            advance: 0.60,
+            strokes: &[
+                &[(0.12, 0.80), (0.12, 0.10)],
+                &[
+                    (0.12, 0.10),
+                    (0.36, 0.10),
+                    (0.46, 0.18),
+                    (0.46, 0.34),
+                    (0.36, 0.44),
+                    (0.12, 0.44),
+                ],
+                &[
+                    (0.12, 0.44),
+                    (0.40, 0.44),
+                    (0.50, 0.54),
+                    (0.50, 0.70),
+                    (0.38, 0.80),
+                    (0.12, 0.80),
+                ],
+            ],
+        },
+        'C' => Glyph {
+            advance: 0.60,
+            strokes: &[&[
+                (0.50, 0.22),
+                (0.40, 0.12),
+                (0.24, 0.12),
+                (0.12, 0.26),
+                (0.10, 0.46),
+                (0.12, 0.66),
+                (0.24, 0.80),
+                (0.40, 0.80),
+                (0.50, 0.68),
+            ]],
+        },
+        'D' => Glyph {
+            advance: 0.64,
+            strokes: &[&[
+                (0.12, 0.80),
+                (0.12, 0.10),
+                (0.34, 0.10),
+                (0.48, 0.20),
+                (0.54, 0.45),
+                (0.48, 0.70),
+                (0.34, 0.80),
+                (0.12, 0.80),
+            ]],
+        },
+        'E' => Glyph {
+            advance: 0.54,
+            strokes: &[
+                &[(0.46, 0.10), (0.12, 0.10), (0.12, 0.80), (0.46, 0.80)],
+                &[(0.12, 0.44), (0.40, 0.44)],
+            ],
+        },
+        'F' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[(0.44, 0.10), (0.12, 0.10), (0.12, 0.80)],
+                &[(0.12, 0.44), (0.38, 0.44)],
+            ],
+        },
+        'G' => Glyph {
+            advance: 0.64,
+            strokes: &[&[
+                (0.52, 0.22),
+                (0.40, 0.10),
+                (0.24, 0.10),
+                (0.12, 0.24),
+                (0.10, 0.46),
+                (0.12, 0.68),
+                (0.26, 0.80),
+                (0.44, 0.80),
+                (0.52, 0.68),
+                (0.52, 0.48),
+                (0.34, 0.48),
+            ]],
+        },
+        'H' => Glyph {
+            advance: 0.62,
+            strokes: &[
+                &[(0.12, 0.10), (0.12, 0.80)],
+                &[(0.50, 0.10), (0.50, 0.80)],
+                &[(0.12, 0.44), (0.50, 0.44)],
+            ],
+        },
+        'I' => Glyph {
+            advance: 0.30,
+            strokes: &[&[(0.15, 0.10), (0.15, 0.80)]],
+        },
+        'J' => Glyph {
+            advance: 0.48,
+            strokes: &[&[(0.36, 0.10), (0.36, 0.64), (0.28, 0.78), (0.16, 0.80), (0.08, 0.70)]],
+        },
+        'K' => Glyph {
+            advance: 0.58,
+            strokes: &[
+                &[(0.12, 0.10), (0.12, 0.80)],
+                &[(0.48, 0.10), (0.12, 0.48), (0.50, 0.80)],
+            ],
+        },
+        'L' => Glyph {
+            advance: 0.50,
+            strokes: &[&[(0.12, 0.10), (0.12, 0.80), (0.44, 0.80)]],
+        },
+        'M' => Glyph {
+            advance: 0.74,
+            strokes: &[&[(0.10, 0.80), (0.10, 0.10), (0.37, 0.54), (0.64, 0.10), (0.64, 0.80)]],
+        },
+        'N' => Glyph {
+            advance: 0.62,
+            strokes: &[&[(0.12, 0.80), (0.12, 0.10), (0.50, 0.80), (0.50, 0.10)]],
+        },
+        'O' => Glyph {
+            advance: 0.64,
+            strokes: &[&[
+                (0.32, 0.10),
+                (0.16, 0.18),
+                (0.10, 0.45),
+                (0.16, 0.72),
+                (0.32, 0.80),
+                (0.48, 0.72),
+                (0.54, 0.45),
+                (0.48, 0.18),
+                (0.32, 0.10),
+            ]],
+        },
+        'P' => Glyph {
+            advance: 0.56,
+            strokes: &[&[
+                (0.12, 0.80),
+                (0.12, 0.10),
+                (0.36, 0.10),
+                (0.48, 0.20),
+                (0.48, 0.36),
+                (0.36, 0.46),
+                (0.12, 0.46),
+            ]],
+        },
+        'Q' => Glyph {
+            advance: 0.64,
+            strokes: &[
+                &[
+                    (0.32, 0.10),
+                    (0.16, 0.18),
+                    (0.10, 0.45),
+                    (0.16, 0.72),
+                    (0.32, 0.80),
+                    (0.48, 0.72),
+                    (0.54, 0.45),
+                    (0.48, 0.18),
+                    (0.32, 0.10),
+                ],
+                &[(0.38, 0.64), (0.56, 0.86)],
+            ],
+        },
+        'R' => Glyph {
+            advance: 0.58,
+            strokes: &[
+                &[
+                    (0.12, 0.80),
+                    (0.12, 0.10),
+                    (0.36, 0.10),
+                    (0.48, 0.20),
+                    (0.48, 0.36),
+                    (0.36, 0.46),
+                    (0.12, 0.46),
+                ],
+                &[(0.32, 0.46), (0.50, 0.80)],
+            ],
+        },
+        'S' => Glyph {
+            advance: 0.56,
+            strokes: &[&[
+                (0.46, 0.20),
+                (0.36, 0.10),
+                (0.20, 0.10),
+                (0.10, 0.22),
+                (0.12, 0.36),
+                (0.28, 0.44),
+                (0.44, 0.52),
+                (0.46, 0.68),
+                (0.36, 0.80),
+                (0.18, 0.80),
+                (0.08, 0.70),
+            ]],
+        },
+        'T' => Glyph {
+            advance: 0.54,
+            strokes: &[&[(0.06, 0.10), (0.48, 0.10)], &[(0.27, 0.10), (0.27, 0.80)]],
+        },
+        'U' => Glyph {
+            advance: 0.62,
+            strokes: &[&[
+                (0.12, 0.10),
+                (0.12, 0.62),
+                (0.20, 0.76),
+                (0.31, 0.80),
+                (0.42, 0.76),
+                (0.50, 0.62),
+                (0.50, 0.10),
+            ]],
+        },
+        'V' => Glyph {
+            advance: 0.60,
+            strokes: &[&[(0.08, 0.10), (0.30, 0.80), (0.52, 0.10)]],
+        },
+        'W' => Glyph {
+            advance: 0.80,
+            strokes: &[&[(0.08, 0.10), (0.22, 0.80), (0.40, 0.34), (0.58, 0.80), (0.72, 0.10)]],
+        },
+        'X' => Glyph {
+            advance: 0.58,
+            strokes: &[&[(0.10, 0.10), (0.48, 0.80)], &[(0.48, 0.10), (0.10, 0.80)]],
+        },
+        'Y' => Glyph {
+            advance: 0.58,
+            strokes: &[
+                &[(0.08, 0.10), (0.29, 0.46), (0.50, 0.10)],
+                &[(0.29, 0.46), (0.29, 0.80)],
+            ],
+        },
+        'Z' => Glyph {
+            advance: 0.56,
+            strokes: &[&[(0.10, 0.10), (0.46, 0.10), (0.10, 0.80), (0.46, 0.80)]],
+        },
+        'a' => Glyph {
+            advance: 0.50,
+            strokes: &[
+                &[(0.10, 0.42), (0.18, 0.34), (0.32, 0.34), (0.40, 0.42), (0.40, 0.80)],
+                &[
+                    (0.40, 0.54),
+                    (0.20, 0.54),
+                    (0.10, 0.62),
+                    (0.10, 0.74),
+                    (0.20, 0.80),
+                    (0.32, 0.80),
+                    (0.40, 0.72),
+                ],
+            ],
+        },
+        'b' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[(0.10, 0.08), (0.10, 0.80)],
+                &[
+                    (0.10, 0.44),
+                    (0.20, 0.34),
+                    (0.34, 0.34),
+                    (0.42, 0.46),
+                    (0.42, 0.68),
+                    (0.34, 0.80),
+                    (0.20, 0.80),
+                    (0.10, 0.70),
+                ],
+            ],
+        },
+        'c' => Glyph {
+            advance: 0.46,
+            strokes: &[&[
+                (0.38, 0.44),
+                (0.30, 0.34),
+                (0.18, 0.34),
+                (0.09, 0.46),
+                (0.09, 0.68),
+                (0.18, 0.80),
+                (0.30, 0.80),
+                (0.38, 0.70),
+            ]],
+        },
+        'd' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[(0.42, 0.08), (0.42, 0.80)],
+                &[
+                    (0.42, 0.44),
+                    (0.32, 0.34),
+                    (0.18, 0.34),
+                    (0.10, 0.46),
+                    (0.10, 0.68),
+                    (0.18, 0.80),
+                    (0.32, 0.80),
+                    (0.42, 0.70),
+                ],
+            ],
+        },
+        'e' => Glyph {
+            advance: 0.50,
+            strokes: &[&[
+                (0.10, 0.56),
+                (0.42, 0.56),
+                (0.40, 0.42),
+                (0.30, 0.34),
+                (0.18, 0.34),
+                (0.10, 0.46),
+                (0.10, 0.68),
+                (0.20, 0.80),
+                (0.34, 0.80),
+                (0.40, 0.74),
+            ]],
+        },
+        'f' => Glyph {
+            advance: 0.34,
+            strokes: &[
+                &[(0.30, 0.10), (0.20, 0.10), (0.14, 0.18), (0.14, 0.80)],
+                &[(0.06, 0.36), (0.28, 0.36)],
+            ],
+        },
+        'g' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[
+                    (0.42, 0.44),
+                    (0.32, 0.34),
+                    (0.18, 0.34),
+                    (0.10, 0.46),
+                    (0.10, 0.66),
+                    (0.18, 0.78),
+                    (0.32, 0.78),
+                    (0.42, 0.68),
+                ],
+                &[(0.42, 0.34), (0.42, 0.86), (0.34, 0.96), (0.20, 0.98), (0.12, 0.92)],
+            ],
+        },
+        'h' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[(0.10, 0.08), (0.10, 0.80)],
+                &[(0.10, 0.46), (0.20, 0.34), (0.34, 0.34), (0.42, 0.44), (0.42, 0.80)],
+            ],
+        },
+        'i' => Glyph {
+            advance: 0.24,
+            strokes: &[&[(0.12, 0.34), (0.12, 0.80)], &[(0.12, 0.14), (0.12, 0.18)]],
+        },
+        'j' => Glyph {
+            advance: 0.28,
+            strokes: &[
+                &[(0.18, 0.34), (0.18, 0.88), (0.12, 0.98), (0.04, 0.96)],
+                &[(0.18, 0.14), (0.18, 0.18)],
+            ],
+        },
+        'k' => Glyph {
+            advance: 0.48,
+            strokes: &[
+                &[(0.10, 0.08), (0.10, 0.80)],
+                &[(0.40, 0.34), (0.10, 0.58), (0.42, 0.80)],
+            ],
+        },
+        'l' => Glyph {
+            advance: 0.24,
+            strokes: &[&[(0.12, 0.08), (0.12, 0.80)]],
+        },
+        'm' => Glyph {
+            advance: 0.74,
+            strokes: &[
+                &[(0.10, 0.34), (0.10, 0.80)],
+                &[(0.10, 0.44), (0.18, 0.34), (0.30, 0.34), (0.37, 0.44), (0.37, 0.80)],
+                &[(0.37, 0.44), (0.45, 0.34), (0.57, 0.34), (0.64, 0.44), (0.64, 0.80)],
+            ],
+        },
+        'n' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[(0.10, 0.34), (0.10, 0.80)],
+                &[(0.10, 0.46), (0.20, 0.34), (0.34, 0.34), (0.42, 0.44), (0.42, 0.80)],
+            ],
+        },
+        'o' => Glyph {
+            advance: 0.52,
+            strokes: &[&[
+                (0.26, 0.34),
+                (0.14, 0.42),
+                (0.10, 0.57),
+                (0.14, 0.72),
+                (0.26, 0.80),
+                (0.38, 0.72),
+                (0.42, 0.57),
+                (0.38, 0.42),
+                (0.26, 0.34),
+            ]],
+        },
+        'p' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[(0.10, 0.34), (0.10, 0.98)],
+                &[
+                    (0.10, 0.44),
+                    (0.20, 0.34),
+                    (0.34, 0.34),
+                    (0.42, 0.46),
+                    (0.42, 0.68),
+                    (0.34, 0.80),
+                    (0.20, 0.80),
+                    (0.10, 0.70),
+                ],
+            ],
+        },
+        'q' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[(0.42, 0.34), (0.42, 0.98)],
+                &[
+                    (0.42, 0.44),
+                    (0.32, 0.34),
+                    (0.18, 0.34),
+                    (0.10, 0.46),
+                    (0.10, 0.68),
+                    (0.18, 0.80),
+                    (0.32, 0.80),
+                    (0.42, 0.70),
+                ],
+            ],
+        },
+        'r' => Glyph {
+            advance: 0.34,
+            strokes: &[
+                &[(0.10, 0.34), (0.10, 0.80)],
+                &[(0.10, 0.48), (0.18, 0.36), (0.30, 0.34)],
+            ],
+        },
+        's' => Glyph {
+            advance: 0.46,
+            strokes: &[&[
+                (0.36, 0.42),
+                (0.28, 0.34),
+                (0.16, 0.34),
+                (0.09, 0.42),
+                (0.12, 0.52),
+                (0.26, 0.56),
+                (0.36, 0.62),
+                (0.38, 0.72),
+                (0.28, 0.80),
+                (0.14, 0.80),
+                (0.08, 0.72),
+            ]],
+        },
+        't' => Glyph {
+            advance: 0.34,
+            strokes: &[
+                &[(0.14, 0.16), (0.14, 0.72), (0.20, 0.80), (0.30, 0.80)],
+                &[(0.06, 0.34), (0.28, 0.34)],
+            ],
+        },
+        'u' => Glyph {
+            advance: 0.52,
+            strokes: &[
+                &[(0.10, 0.34), (0.10, 0.68), (0.18, 0.80), (0.32, 0.80), (0.42, 0.68)],
+                &[(0.42, 0.34), (0.42, 0.80)],
+            ],
+        },
+        'v' => Glyph {
+            advance: 0.48,
+            strokes: &[&[(0.08, 0.34), (0.24, 0.80), (0.40, 0.34)]],
+        },
+        'w' => Glyph {
+            advance: 0.68,
+            strokes: &[&[(0.08, 0.34), (0.20, 0.80), (0.34, 0.44), (0.48, 0.80), (0.60, 0.34)]],
+        },
+        'x' => Glyph {
+            advance: 0.48,
+            strokes: &[&[(0.10, 0.34), (0.38, 0.80)], &[(0.38, 0.34), (0.10, 0.80)]],
+        },
+        'y' => Glyph {
+            advance: 0.48,
+            strokes: &[
+                &[(0.08, 0.34), (0.24, 0.78)],
+                &[(0.40, 0.34), (0.18, 0.96), (0.10, 0.98)],
+            ],
+        },
+        'z' => Glyph {
+            advance: 0.46,
+            strokes: &[&[(0.10, 0.34), (0.38, 0.34), (0.10, 0.80), (0.38, 0.80)]],
+        },
+        _ => Glyph {
+            advance: 0.50,
+            strokes: &[&[(0.10, 0.14), (0.40, 0.14), (0.40, 0.78), (0.10, 0.78), (0.10, 0.14)]],
+        },
+    }
+}
+
+/// Measure proportional width of `text` in logical DIPs for font size `size`.
+pub fn measure_text(text: &str, size: f64) -> f64 {
+    text.chars().map(|ch| glyph_for(ch).advance * size).sum()
+}
+
+/// Truncate `text` with a trailing `…` so its measured width never exceeds `max_width` DIPs.
+pub fn truncate_text_to_width(text: &str, size: f64, max_width: f64) -> String {
+    if measure_text(text, size) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis_w = measure_text("…", size);
+    if max_width <= ellipsis_w {
+        return "…".to_string();
+    }
+    let budget = max_width - ellipsis_w;
+    let mut out = String::new();
+    let mut width = 0.0;
+    for ch in text.chars() {
+        let cw = glyph_for(ch).advance * size;
+        if width + cw > budget {
+            break;
+        }
+        out.push(ch);
+        width += cw;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+/// Word-wrap `text` into at most `max_lines` lines fitting `max_width` DIPs.
+pub fn wrap_text(text: &str, size: f64, max_width: f64, max_lines: usize) -> Vec<String> {
+    if text.is_empty() || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if measure_text(&candidate, size) <= max_width || cur.is_empty() {
+            cur = candidate;
+        } else {
+            lines.push(cur);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(cur);
+    }
+    lines
+}
+
+impl Canvas {
+    /// Render crisp anti-aliased vector-stroke text at top-left `(x, y)` in logical DIPs.
+    pub fn draw_text(&mut self, text: &str, origin: Point, style: TypeStyle, color: Rgba) {
+        let stroke_w = style.size
+            * match style.weight {
+                FontWeight::Regular => 0.082,
+                FontWeight::Medium => 0.098,
+                FontWeight::Semibold => 0.114,
+                FontWeight::Heavy => 0.145,
+            };
+        let mut cursor_x = origin.x;
+        for ch in text.chars() {
+            let g = glyph_for(ch);
+            let adv = if style.monospace {
+                0.58 * style.size
+            } else {
+                g.advance * style.size
+            };
+            let x_pad = if style.monospace {
+                (adv - g.advance * style.size) * 0.5
+            } else {
+                0.0
+            };
+            for poly in g.strokes {
+                if poly.len() == 1 {
+                    let pt = Point::new(
+                        cursor_x + x_pad + poly[0].0 * style.size,
+                        origin.y + poly[0].1 * style.size,
+                    );
+                    self.fill_circle(pt, stroke_w * 0.65, color);
+                } else {
+                    for seg in poly.windows(2) {
+                        let a = Point::new(
+                            cursor_x + x_pad + seg[0].0 * style.size,
+                            origin.y + seg[0].1 * style.size,
+                        );
+                        let b = Point::new(
+                            cursor_x + x_pad + seg[1].0 * style.size,
+                            origin.y + seg[1].1 * style.size,
+                        );
+                        self.stroke_line(a, b, stroke_w, color);
+                    }
+                }
+            }
+            cursor_x += adv;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Companion Buddy, Pill, Speech Bubble & Ink Renderers
+// ---------------------------------------------------------------------------
+
+/// Parameters for drawing a single Companion Buddy (`BuddyView`).
+#[derive(Debug, Clone, Copy)]
+pub struct BuddyDrawParams {
+    /// Top-left of the canonical `28 x 28` Drop box in canvas-local DIPs.
+    pub box_origin: Point,
+    pub state: BuddyState,
+    pub mic_level: f64,
+    pub time: f64,
+    pub breath: f64,
+    pub burst_elapsed: Option<f64>,
+    pub scale: f64,
+    pub tilt_deg: f64,
+    pub scheme: ColorScheme,
+    pub a11y: AccessibilitySettings,
+}
+
+/// Draw the Companion Buddy (rings, done burst, drop glow, gradient teardrop,
+/// thinking shimmer, rotated specular highlight, contrast & white borders,
+/// and state inner glyph).
+pub fn render_buddy(canvas: &mut Canvas, p: BuddyDrawParams) {
+    let pal = palette::resolve(p.scheme);
+    let total_scale = p.scale * (1.0 + 0.035 * p.breath);
+    let anchor = Point::new(buddy::BODY_CENTER.0, buddy::BODY_CENTER.1); // (16, 16)
+    let center_canvas = Point::new(
+        p.box_origin.x + anchor.x * p.scale,
+        p.box_origin.y + anchor.y * p.scale - 1.5 * p.breath * p.scale,
+    );
+
+    // 1. Listening mic rings behind the Drop.
+    if p.state == BuddyState::Listening {
+        let lv = p.mic_level;
+        let base_r = 11.0 * p.scale;
+        let r1 = base_r * if p.a11y.reduce_motion { 1.3 } else { 1.0 + lv * 0.9 };
+        let a1 = if p.a11y.reduce_motion { 0.2 + lv * 0.5 } else { 0.55 } as f32;
+        canvas.stroke_circle(center_canvas, r1, 1.6 * p.scale, pal.canopy.with_alpha(a1));
+        if !p.a11y.reduce_motion {
+            let r2 = base_r * (1.3 + lv * 1.3);
+            canvas.stroke_circle(center_canvas, r2, 1.2 * p.scale, pal.canopy.with_alpha(0.22));
+        }
+    }
+
+    // 2. Done burst ring.
+    if let Some(b) = p.burst_elapsed
+        && (0.0..0.6).contains(&b)
+    {
+        let br = 11.0 * p.scale * (0.6 + 1.6 * (b / 0.6));
+        let ba = (0.5 * (1.0 - b / 0.6)) as f32;
+        canvas.stroke_circle(center_canvas, br, 2.0 * p.scale, pal.landed.with_alpha(ba));
+    }
+
+    // 3. Transform helper: canvas-local point -> canonical 28x28 Drop point.
+    let rad = -p.tilt_deg.to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    let to_canonical = |pt: Point| -> Point {
+        let dx = (pt.x - center_canvas.x) / total_scale;
+        let dy = (pt.y - center_canvas.y) / total_scale;
+        let rx = dx * cos_r - dy * sin_r;
+        let ry = dx * sin_r + dy * cos_r;
+        Point::new(rx + anchor.x, ry + anchor.y)
+    };
+
+    let (glow_color, glow_r, glow_y) = p.state.glow(p.scheme);
+    let body_stops = gradient::body_colors(p.state, p.scheme);
+    let pad = (glow_r * 2.4 + 20.0) * total_scale;
+    let bounds = Rect::new(
+        center_canvas.x - pad,
+        center_canvas.y - pad,
+        pad * 2.0,
+        pad * 2.0 + glow_y * total_scale,
+    );
+    let (x0, y0, x1, y1) = canvas.pixel_bounds(bounds, 2.0);
+    let sigma = (glow_r * 0.72 * total_scale).max(0.5);
+
+    // Shimmer parameters for `Thinking`.
+    let shimmer_x = BuddyModel::shimmer_offset(p.time);
+    let shimmer_ang = (-25.0_f64).to_radians();
+    let (sh_sin, sh_cos) = shimmer_ang.sin_cos();
+    let shimmer_stops = [
+        Rgba::TRANSPARENT,
+        Rgba::white(0.80),
+        pal.sky.with_alpha(0.50),
+        Rgba::TRANSPARENT,
+    ];
+
+    // Specular ellipse at (12.5, 12.5), 9x6, rotated -45 deg.
+    let spec_ang = (45.0_f64).to_radians();
+    let (sp_sin, sp_cos) = spec_ang.sin_cos();
+
+    for py in y0..y1 {
+        let ly = (py as f64 + 0.5) / canvas.scale;
+        for px in x0..x1 {
+            let lx = (px as f64 + 0.5) / canvas.scale;
+
+            // Drop glow shadow (offset by glow_y downward).
+            let shadow_c = to_canonical(Point::new(lx, ly - glow_y * total_scale));
+            let d_shadow = sdf_drop_canonical(shadow_c) * total_scale;
+            let sh_falloff = if d_shadow <= 0.0 {
+                1.0
+            } else {
+                let t = d_shadow / sigma;
+                (-0.5 * t * t).exp()
+            };
+            if sh_falloff > 0.004 {
+                canvas.blend_pixel(px, py, glow_color, sh_falloff as f32);
+            }
+
+            let cp = to_canonical(Point::new(lx, ly));
+            let d_can = sdf_drop_canonical(cp);
+            let d_world = d_can * total_scale;
+
+            // High-contrast outer stroke (2.6pt ink @ 0.60).
+            if p.a11y.increase_contrast {
+                let hc_half = buddy::HIGH_CONTRAST_STROKE_WIDTH * 0.5 * total_scale;
+                let cov_hc = canvas.aa_cov(d_world.abs() - hc_half);
+                if cov_hc > 0.0 {
+                    canvas.blend_pixel(px, py, pal.ink.with_alpha(buddy::HIGH_CONTRAST_STROKE_ALPHA), cov_hc);
+                }
+            }
+
+            // Teardrop body fill with 3-stop topLeading -> bottomTrailing gradient.
+            let cov_body = canvas.aa_cov(d_world);
+            if cov_body > 0.0 {
+                let gt = (((cp.x + cp.y) / (2.0 * buddy::SIZE)) as f32).clamp(0.0, 1.0);
+                let base_col = gradient::sample(&body_stops, gt);
+                canvas.blend_pixel(px, py, base_col, cov_body);
+
+                // Thinking diagonal shimmer band clipped to teardrop.
+                if p.state == BuddyState::Thinking && !p.a11y.reduce_motion {
+                    let sx = cp.x - 14.0 - shimmer_x;
+                    let sy = cp.y - 14.0;
+                    let band_x = sx * sh_cos - sy * sh_sin;
+                    if band_x.abs() <= 7.0 {
+                        let u = ((band_x + 7.0) / 14.0) as f32;
+                        let scol = gradient::sample(&shimmer_stops, u);
+                        canvas.blend_pixel(px, py, scol, cov_body);
+                    }
+                }
+
+                // Specular highlight: 9x6 ellipse rotated -45 deg at (12.5, 12.5).
+                let ex = cp.x - 12.5;
+                let ey = cp.y - 12.5;
+                let rx = ex * sp_cos - ey * sp_sin;
+                let ry = ex * sp_sin + ey * sp_cos;
+                let ed = ((rx / 4.5).hypot(ry / 3.0) - 1.0) * 3.5 * total_scale;
+                let cov_spec = canvas.aa_cov(ed);
+                if cov_spec > 0.0 {
+                    canvas.blend_pixel(px, py, Rgba::white(0.35), cov_body * cov_spec);
+                }
+            }
+
+            // Crisp white teardrop outline (1.6pt white @ 0.95).
+            let border_half = buddy::BORDER_STROKE_WIDTH * 0.5 * total_scale;
+            let cov_border = canvas.aa_cov(d_world.abs() - border_half);
+            if cov_border > 0.0 {
+                canvas.blend_pixel(px, py, Rgba::white(buddy::BORDER_STROKE_ALPHA), cov_border);
+            }
+        }
+    }
+
+    // 4. Inner glyph centered at (16, 16) in canonical space.
+    match p.state {
+        BuddyState::Paused | BuddyState::Waiting => {
+            let bw = 2.2 * total_scale;
+            let bh = 7.0 * total_scale;
+            let gap = 2.2 * total_scale;
+            let br = 0.8 * total_scale;
+            let left = Rect::new(center_canvas.x - gap * 0.5 - bw, center_canvas.y - bh * 0.5, bw, bh);
+            let right = Rect::new(center_canvas.x + gap * 0.5, center_canvas.y - bh * 0.5, bw, bh);
+            canvas.fill_rounded_rect(left, br, Rgba::WHITE);
+            canvas.fill_rounded_rect(right, br, Rgba::WHITE);
+        }
+        BuddyState::Error => {
+            let sw = 1.9 * total_scale;
+            canvas.stroke_line(
+                Point::new(center_canvas.x, center_canvas.y - 3.6 * total_scale),
+                Point::new(center_canvas.x, center_canvas.y + 0.8 * total_scale),
+                sw,
+                Rgba::WHITE,
+            );
+            canvas.fill_circle(
+                Point::new(center_canvas.x, center_canvas.y + 3.4 * total_scale),
+                1.15 * total_scale,
+                Rgba::WHITE,
+            );
+        }
+        BuddyState::Done => {
+            let sw = 1.75 * total_scale;
+            let p0 = Point::new(center_canvas.x - 3.4 * total_scale, center_canvas.y + 0.3 * total_scale);
+            let p1 = Point::new(center_canvas.x - 0.8 * total_scale, center_canvas.y + 2.9 * total_scale);
+            let p2 = Point::new(center_canvas.x + 3.8 * total_scale, center_canvas.y - 2.6 * total_scale);
+            canvas.stroke_line(p0, p1, sw, Rgba::WHITE);
+            canvas.stroke_line(p1, p2, sw, Rgba::WHITE);
+        }
+        _ => {}
+    }
+}
+
+/// Draw the `LabelPill` capsule: state dot + word + circular Stop button.
+pub fn render_label_pill(
+    canvas: &mut Canvas,
+    layout: PillLayout,
+    state: BuddyState,
+    text: &str,
+    time: f64,
+    scheme: ColorScheme,
+    a11y: AccessibilitySettings,
+) {
+    let PillLayout::Label {
+        frame,
+        dot_center,
+        stop_btn,
+    } = layout
+    else {
+        return;
+    };
+    let pal = palette::resolve(scheme);
+    canvas.draw_floating_surface(frame, frame.height * 0.5, scheme, a11y);
+
+    let dot_alpha = if state == BuddyState::Listening {
+        (0.55 + 0.45 * (2.0 * PI * time / 1.2).cos()) as f32
+    } else {
+        1.0
+    };
+    canvas.fill_circle(dot_center, 3.0, state.dot(scheme).with_alpha(dot_alpha));
+
+    let text_origin = Point::new(dot_center.x + 3.0 + 7.0, frame.y + (frame.height - 11.5) * 0.5);
+    canvas.draw_text(text, text_origin, typography::LABEL, pal.ink);
+
+    // Circular stop button with inner 7x7 rounded square.
+    let stop_c = Point::new(stop_btn.mid_x(), stop_btn.mid_y());
+    canvas.fill_circle(stop_c, 9.0, pal.ink.with_alpha(0.10));
+    canvas.fill_rounded_rect(Rect::new(stop_c.x - 3.5, stop_c.y - 3.5, 7.0, 7.0), 1.5, pal.ink);
+}
+
+/// Draw the `ConfirmPill` capsule: countdown ring + summary + `"in N s"` + divider + Cancel + Now.
+pub fn render_confirm_pill(
+    canvas: &mut Canvas,
+    layout: PillLayout,
+    confirm: &Confirm,
+    time: f64,
+    scheme: ColorScheme,
+    a11y: AccessibilitySettings,
+) {
+    let PillLayout::Confirm {
+        frame,
+        ring_center,
+        divider_x,
+        cancel_btn,
+        now_btn,
+    } = layout
+    else {
+        return;
+    };
+    let pal = palette::resolve(scheme);
+    canvas.draw_floating_surface(frame, frame.height * 0.5, scheme, a11y);
+
+    let rem = confirm.remaining(time);
+    let secs = confirm.display_seconds(time);
+    let frac = if confirm.total > 0.0 { rem / confirm.total } else { 0.0 };
+
+    // 22x22 countdown ring track + hold arc + centered mono digits.
+    let track_col = if confirm.is_hovering() {
+        pal.hold.with_alpha(0.20)
+    } else {
+        pal.ink.with_alpha(0.12)
+    };
+    let ring_r = (Confirm::RING_SIZE - Confirm::RING_STROKE) * 0.5;
+    canvas.stroke_circle(ring_center, ring_r, Confirm::RING_STROKE, track_col);
+    canvas.stroke_arc_top_cw(ring_center, ring_r, Confirm::RING_STROKE, frac, pal.hold);
+    let sec_str = secs.to_string();
+    let sec_w = measure_text(&sec_str, typography::MONO_STRONG.size);
+    canvas.draw_text(
+        &sec_str,
+        Point::new(
+            ring_center.x - sec_w * 0.5,
+            ring_center.y - typography::MONO_STRONG.size * 0.48,
+        ),
+        typography::MONO_STRONG,
+        pal.ink,
+    );
+
+    // Summary text (strictly truncated to 240 DIPs) + "in N s" callout.
+    let text_y = frame.y + (frame.height - 11.5) * 0.5;
+    let summary_x = frame.x + 6.0 + 22.0 + 8.0;
+    let fitted_summary = truncate_text_to_width(&confirm.summary, typography::LABEL.size, 240.0);
+    canvas.draw_text(
+        &fitted_summary,
+        Point::new(summary_x, text_y),
+        typography::LABEL,
+        pal.ink,
+    );
+    let summary_w = measure_text(&confirm.summary, typography::LABEL.size).min(240.0);
+    let in_str = format!("in {secs} s");
+    canvas.draw_text(
+        &in_str,
+        Point::new(summary_x + summary_w + 8.0, text_y),
+        typography::CALLOUT,
+        pal.ink2,
+    );
+
+    // Vertical hairlineStrong divider (0.5 x 18).
+    let div_y = frame.y + (frame.height - 18.0) * 0.5;
+    canvas.fill_rounded_rect(Rect::new(divider_x, div_y, 0.75, 18.0), 0.2, pal.hairline_strong);
+
+    // Cancel button (filled capsule ink @ 0.07) + Now button (canopy text).
+    canvas.fill_rounded_rect(cancel_btn, cancel_btn.height * 0.5, pal.ink.with_alpha(0.07));
+    let cancel_tw = measure_text("Cancel", typography::LABEL.size);
+    canvas.draw_text(
+        "Cancel",
+        Point::new(
+            cancel_btn.mid_x() - cancel_tw * 0.5,
+            cancel_btn.y + (cancel_btn.height - 11.5) * 0.5,
+        ),
+        typography::LABEL,
+        pal.ink,
+    );
+
+    let now_tw = measure_text("Now", typography::LABEL.size);
+    canvas.draw_text(
+        "Now",
+        Point::new(
+            now_btn.mid_x() - now_tw * 0.5,
+            now_btn.y + (now_btn.height - 11.5) * 0.5,
+        ),
+        typography::LABEL,
+        pal.canopy,
+    );
+}
+
+/// Draw the `SpeechBubble` beside `buddy_center_local` with automatic left-flip.
+pub fn render_speech_bubble(
+    canvas: &mut Canvas,
+    bubble: &Bubble,
+    buddy_center_local: Point,
+    screen_size: Size,
+    time: f64,
+    scheme: ColorScheme,
+    a11y: AccessibilitySettings,
+) {
+    let opacity = bubble.opacity(time) as f32;
+    if opacity <= 0.005 {
+        return;
+    }
+    let pal = palette::resolve(scheme);
+    let shown = bubble.visible_text(time);
+    let lines = wrap_text(
+        shown,
+        typography::BUBBLE.size,
+        Bubble::MAX_TEXT_WIDTH,
+        Bubble::LINE_LIMIT,
+    );
+    let max_line_w = lines
+        .iter()
+        .map(|l| measure_text(l, typography::BUBBLE.size))
+        .fold(0.0_f64, f64::max)
+        .max(24.0);
+    let caret_extra = if bubble.style == BubbleStyle::Transcript {
+        4.0
+    } else {
+        0.0
+    };
+    let line_h = typography::BUBBLE.size * 1.32;
+    let body_w = (max_line_w + caret_extra + 24.0).min(240.0);
+    let body_h = (lines.len().max(1) as f64 * line_h + 18.0).min(Bubble::CONTAINER_HEIGHT);
+    let layout = Bubble::layout(buddy_center_local, screen_size);
+    let dy = bubble.y_offset(time);
+    let body_x = if layout.tail_on_left {
+        buddy_center_local.x + Bubble::EDGE_GAP
+    } else {
+        buddy_center_local.x - Bubble::EDGE_GAP - body_w
+    };
+    let body_rect = Rect::new(body_x, buddy_center_local.y - body_h * 0.5 + dy, body_w, body_h);
+    let corner_r = radius::BUBBLE.min(body_h * 0.5);
+
+    let style = FloatingSurfaceStyle::resolve(scheme, a11y);
+    for (sc, sr, sy) in style.shadows {
+        canvas.draw_rounded_shadow(body_rect, corner_r, sc.scale_alpha(opacity), sr, sy);
+    }
+
+    // Fill and stroke unified BubbleShape (body + tail).
+    let bounds = Rect::new(
+        body_rect.x - Bubble::TAIL_LENGTH - 2.0,
+        body_rect.y - 2.0,
+        body_rect.width + Bubble::TAIL_LENGTH * 2.0 + 4.0,
+        body_rect.height + 4.0,
+    );
+    let (x0, y0, x1, y1) = canvas.pixel_bounds(bounds, 2.0);
+    let fill_col = if style.solid {
+        style.fill.scale_alpha(opacity)
+    } else {
+        match scheme {
+            ColorScheme::Light => Rgba::hex(0xFFFFFF, 0.88 * opacity),
+            ColorScheme::Dark => Rgba::hex(0x1E2028, 0.90 * opacity),
+        }
+    };
+    let border_col = style.border_color.scale_alpha(opacity);
+    let half_b = style.border_width * 0.5;
+    for py in y0..y1 {
+        let ly = (py as f64 + 0.5) / canvas.scale;
+        for px in x0..x1 {
+            let lx = (px as f64 + 0.5) / canvas.scale;
+            let d = sdf_bubble(Point::new(lx, ly), body_rect, corner_r, layout.tail_on_left);
+            let cov_f = canvas.aa_cov(d);
+            if cov_f > 0.0 {
+                canvas.blend_pixel(px, py, fill_col, cov_f);
+            }
+            let cov_b = canvas.aa_cov(d.abs() - half_b);
+            if cov_b > 0.0 {
+                canvas.blend_pixel(px, py, border_col, cov_b);
+            }
+        }
+    }
+
+    let text_col = if bubble.style == BubbleStyle::Transcript {
+        pal.ink2.scale_alpha(opacity)
+    } else {
+        pal.ink.scale_alpha(opacity)
+    };
+    let mut y = body_rect.y + 9.0;
+    let mut last_end_x = body_rect.x + 12.0;
+    let mut last_y = y;
+    for line in &lines {
+        canvas.draw_text(line, Point::new(body_rect.x + 12.0, y), typography::BUBBLE, text_col);
+        last_end_x = body_rect.x + 12.0 + measure_text(line, typography::BUBBLE.size);
+        last_y = y;
+        y += line_h;
+    }
+
+    if bubble.caret_visible(time) {
+        canvas.fill_rounded_rect(
+            Rect::new(last_end_x + 2.0, last_y + 1.0, 1.5, 15.0),
+            0.5,
+            pal.canopy.scale_alpha(opacity),
+        );
+    }
+}
+
+/// Draw legacy `InkLayer` annotations (`circle`, `highlight`, `arrow`, `label`, `text`, `rect`).
+pub fn render_ink_layer(canvas: &mut Canvas, inks: &[Ink], origin: Point, time: f64) {
+    let screen_w = canvas.logical_width;
+    let screen_h = canvas.logical_height;
+    for ink in inks {
+        let op = ink.opacity(time) as f32;
+        if op <= 0.005 {
+            continue;
+        }
+        let col = ink.color.scale_alpha(op);
+        let r = ink.rect.offset_by(-origin.x, -origin.y);
+        if ink.shape.respects_clip() {
+            if let Some(clips) = &ink.clip {
+                let local_clips = clips.iter().map(|c| c.offset_by(-origin.x, -origin.y)).collect();
+                canvas.set_clip(Some(local_clips));
+            }
+        }
+        match ink.shape {
+            InkShape::Circle => canvas.stroke_ellipse(r, 3.0, col),
+            InkShape::Highlight => {
+                let hr = r.inset_by(-3.0, -3.0);
+                canvas.fill_rounded_rect(hr, 6.0, col.scale_alpha(0.14));
+                canvas.stroke_rounded_rect(hr, 6.0, 2.5, col);
+            }
+            InkShape::Arrow => {
+                if let Some(end) = ink.end {
+                    let a = r.origin();
+                    let b = end - origin;
+                    let angle = (b.y - a.y).atan2(b.x - a.x);
+                    let head = 14.0;
+                    let shaft_end = Point::new(b.x - angle.cos() * head * 0.6, b.y - angle.sin() * head * 0.6);
+                    canvas.stroke_line(a, shaft_end, 3.0, col);
+                    let left = Point::new(
+                        b.x - (angle - PI / 7.0).cos() * head,
+                        b.y - (angle - PI / 7.0).sin() * head,
+                    );
+                    let right = Point::new(
+                        b.x - (angle + PI / 7.0).cos() * head,
+                        b.y - (angle + PI / 7.0).sin() * head,
+                    );
+                    canvas.fill_triangle(b, left, right, col);
+                }
+            }
+            InkShape::Label => {
+                if let Some(txt) = &ink.text
+                    && !txt.is_empty()
+                {
+                    let fitted = truncate_text_to_width(txt, typography::HEADLINE.size, 280.0);
+                    let tw = measure_text(&fitted, typography::HEADLINE.size).min(280.0);
+                    let w = tw + 20.0;
+                    let h = typography::HEADLINE.size + 12.0;
+                    let below = r.max_y() + 10.0 + h < screen_h;
+                    let x = (r.mid_x() - w * 0.5).clamp(8.0, (screen_w - w - 8.0).max(8.0));
+                    let y = if below { r.max_y() + 10.0 } else { r.min_y() - 10.0 - h };
+                    let box_r = Rect::new(x, y, w, h);
+                    canvas.fill_rounded_rect(box_r, h * 0.5, col);
+                    canvas.draw_text(
+                        &fitted,
+                        Point::new(box_r.x + 10.0, box_r.y + 5.5),
+                        typography::HEADLINE,
+                        Rgba::white(op),
+                    );
+                }
+            }
+            InkShape::Text => {
+                if let Some(txt) = &ink.text
+                    && !txt.is_empty()
+                {
+                    let tw = measure_text(txt, typography::HEADLINE.size);
+                    canvas.draw_text(
+                        txt,
+                        Point::new(r.mid_x() - tw * 0.5, r.mid_y() - typography::HEADLINE.size * 0.5),
+                        typography::HEADLINE,
+                        col,
+                    );
+                }
+            }
+            InkShape::Rect => {
+                canvas.stroke_dashed_rounded_rect(r, 6.0, 2.0, 6.0, 4.0, col);
+            }
+        }
+        canvas.set_clip(None);
+    }
+}
+
+/// Render the full live overlay onto `canvas` in exact z-order matching `OverlayRootView`:
+/// InkLayer -> Trail -> Ripple -> Buddy -> SpeechBubble -> Pill (Confirm or Label).
+/// Returns the rendered [`PillLayout`] in global DIPs (if a pill is visible).
+pub fn render_overlay_frame(
+    canvas: &mut Canvas,
+    model: &BuddyModel,
+    origin: Point,
+    scheme: ColorScheme,
+    a11y: AccessibilitySettings,
+) -> Option<PillLayout> {
+    let pal = palette::resolve(scheme);
+    let pose = &model.pose;
+    let time = pose.time;
+    let tip = pose.tip - origin;
+    let center = Point::new(tip.x + buddy::TIP_TO_CENTER.0, tip.y + buddy::TIP_TO_CENTER.1);
+    let screen_size = Size::new(canvas.logical_width, canvas.logical_height);
+    let screen_local = Rect::new(0.0, 0.0, canvas.logical_width, canvas.logical_height);
+    let screen_global = Rect::new(origin.x, origin.y, canvas.logical_width, canvas.logical_height);
+    let owns_tip = screen_local.contains_half_open(tip);
+    let on_screen = owns_tip || screen_local.inset_by(-28.0, -28.0).contains(tip);
+
+    // 1. Legacy Ink layer.
+    if !model.ink.is_empty() {
+        render_ink_layer(canvas, &model.ink, origin, time);
+    }
+
+    // 2. Flight trail dots (newest first).
+    if !pose.trail.is_empty() && !a11y.reduce_motion {
+        for dot in &pose.trail {
+            let p = dot.point - origin;
+            canvas.fill_circle(p, dot.size * 0.5, pal.canopy.with_alpha(dot.alpha as f32));
+        }
+    }
+
+    // 3. Click landing ripple.
+    if let Some(rip) = model.ripple {
+        let (scale, op) = rip.params(time);
+        if op > 0.005 {
+            canvas.stroke_circle(
+                rip.point - origin,
+                Ripple::BASE_DIAMETER * 0.5 * scale,
+                Ripple::STROKE_WIDTH,
+                pal.canopy.with_alpha(op as f32),
+            );
+        }
+    }
+
+    if !model.visible || !on_screen {
+        return None;
+    }
+
+    // 4. Companion Buddy body.
+    render_buddy(
+        canvas,
+        BuddyDrawParams {
+            box_origin: Point::new(tip.x - buddy::TIP.0 + pose.shake, tip.y - buddy::TIP.1),
+            state: model.state,
+            mic_level: model.mic_level,
+            time,
+            breath: pose.breath,
+            burst_elapsed: model.burst_start.map(|b| time - b),
+            scale: pose.scale,
+            tilt_deg: pose.tilt,
+            scheme,
+            a11y,
+        },
+    );
+
+    // 5. Speech / transcript bubble & 6. Active pill: rendered strictly on the
+    // single monitor owning `tip` so multi-monitor boundaries never duplicate UI.
+    if !owns_tip {
+        return None;
+    }
+    if let Some(b) = &model.bubble {
+        render_speech_bubble(canvas, b, center, screen_size, time, scheme, a11y);
+    }
+
+    let layout = model.pill_layout_with(screen_global, measure_text);
+    if let Some(global_layout) = layout {
+        let local_layout = offset_pill_layout(global_layout, -origin.x, -origin.y);
+        if let Some(c) = &model.confirm {
+            render_confirm_pill(canvas, local_layout, c, time, scheme, a11y);
+        } else {
+            render_label_pill(canvas, local_layout, model.state, &model.label_text, time, scheme, a11y);
+        }
+    }
+    layout
+}
+
+fn offset_pill_layout(layout: PillLayout, dx: f64, dy: f64) -> PillLayout {
+    match layout {
+        PillLayout::Confirm {
+            frame,
+            ring_center,
+            divider_x,
+            cancel_btn,
+            now_btn,
+        } => PillLayout::Confirm {
+            frame: frame.offset_by(dx, dy),
+            ring_center: ring_center.offset(dx, dy),
+            divider_x: divider_x + dx,
+            cancel_btn: cancel_btn.offset_by(dx, dy),
+            now_btn: now_btn.offset_by(dx, dy),
+        },
+        PillLayout::Label {
+            frame,
+            dot_center,
+            stop_btn,
+        } => PillLayout::Label {
+            frame: frame.offset_by(dx, dy),
+            dot_center: dot_center.offset(dx, dy),
+            stop_btn: stop_btn.offset_by(dx, dy),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `--shot overlay` / `overlay-demo` Showcases (Light & Dark)
+// ---------------------------------------------------------------------------
+
+/// Render the `DemoStageView` backdrop (Altitude sky gradient + light Directory search card).
+pub fn render_demo_stage_backdrop(canvas: &mut Canvas, query: &str, result: &str) {
+    let stage = Rect::new(0.0, 0.0, canvas.logical_width, canvas.logical_height);
+    canvas.fill_vertical_gradient(stage, &gradient::ALTITUDE);
+
+    let card_w = 360.0;
+    let card_h = 190.0;
+    let card = Rect::new(
+        (canvas.logical_width - card_w) * 0.5 - 60.0,
+        (canvas.logical_height - card_h) * 0.5 - 20.0,
+        card_w,
+        card_h,
+    );
+    canvas.draw_rounded_shadow(card, radius::WINDOW, Rgba::black(0.18), 20.0, 12.0);
+    canvas.fill_rounded_rect(card, radius::WINDOW, Rgba::WHITE);
+
+    // Window dots.
+    let dot_y = card.y + 21.5;
+    for (i, hex) in [0xFF5F57u32, 0xFEBC2E, 0x28C840].into_iter().enumerate() {
+        canvas.fill_circle(
+            Point::new(card.x + 21.5 + i as f64 * 17.0, dot_y),
+            5.5,
+            Rgba::hex(hex, 1.0),
+        );
+    }
+
+    let ink = Rgba::hex(0x15171C, 1.0);
+    let ink2 = Rgba::hex(0x5A606C, 1.0);
+    canvas.draw_text(
+        "Directory",
+        Point::new(card.x + 16.0, card.y + 40.0),
+        typography::TITLE,
+        ink,
+    );
+
+    // Search input field + Search button.
+    let field = Rect::new(card.x + 16.0, card.y + 68.0, 220.0, 26.0);
+    canvas.fill_rounded_rect(field, 7.0, Rgba::WHITE);
+    let field_border = if query.is_empty() {
+        Rgba::black(0.12)
+    } else {
+        Rgba::black(0.35)
+    };
+    canvas.stroke_rounded_rect(field, 7.0, if query.is_empty() { 0.75 } else { 1.5 }, field_border);
+    let display_q = if query.is_empty() { "Search" } else { query };
+    let q_col = if query.is_empty() {
+        Rgba::hex(0x8C919C, 1.0)
+    } else {
+        ink
+    };
+    canvas.draw_text(
+        display_q,
+        Point::new(field.x + 10.0, field.y + 6.5),
+        typography::BODY,
+        q_col,
+    );
+
+    let btn = Rect::new(field.max_x() + 8.0, field.y, 70.0, 26.0);
+    canvas.fill_rounded_rect(btn, 7.0, Rgba::hex(0xF2F3F5, 1.0));
+    canvas.stroke_rounded_rect(btn, 7.0, 0.75, Rgba::black(0.12));
+    let bw = measure_text("Search", typography::HEADLINE.size);
+    canvas.draw_text(
+        "Search",
+        Point::new(btn.mid_x() - bw * 0.5, btn.y + 6.5),
+        typography::HEADLINE,
+        ink,
+    );
+
+    canvas.draw_text(
+        result,
+        Point::new(card.x + 16.0, card.y + 108.0),
+        typography::MONO,
+        ink2,
+    );
+}
+
+/// Render the 7-state Companion Buddy strip (`BuddySheetView`), `1162 x 204` DIPs.
+pub fn render_buddy_sheet(scheme: ColorScheme, a11y: AccessibilitySettings, time: f64, scale: f64) -> Canvas {
+    let pal = palette::resolve(scheme);
+    let items: [(BuddyState, &str, &str, &str); 7] = [
+        (BuddyState::Idle, "Idle", "Idle", "Follows your cursor"),
+        (
+            BuddyState::Listening,
+            "Listening",
+            "Listening",
+            "Rings follow your voice",
+        ),
+        (BuddyState::Thinking, "Thinking", "Thinking", "A light shimmer"),
+        (BuddyState::Working, "Working", "Working", "Flies, leaves a trail"),
+        (BuddyState::Paused, "Paused", "Paused", "Amber and still"),
+        (
+            BuddyState::Error,
+            "Can't find Search",
+            "Error",
+            "One shake, plain words",
+        ),
+        (BuddyState::Done, "Done", "Done", "Landed, verified"),
+    ];
+    let card_w = 162.0;
+    let gap = 12.0;
+    let pad = 16.0;
+    let total_w = (pad * 2.0 + items.len() as f64 * card_w + (items.len() - 1) as f64 * gap).round() as u32;
+    let total_h = 204u32;
+    let mut canvas = Canvas::new(total_w, total_h, scale);
+    canvas.fill_solid(pal.surface_sunken);
+
+    for (idx, (state, pill_text, heading, subtitle)) in items.into_iter().enumerate() {
+        let cx = pad + idx as f64 * (card_w + gap);
+        let card = Rect::new(cx, pad, card_w, 172.0);
+        canvas.fill_rounded_rect(card, radius::CARD, pal.surface);
+        canvas.stroke_rounded_rect(card, radius::CARD, 0.75, pal.hairline);
+
+        let stage = Rect::new(card.x + 1.0, card.y + 1.0, card.width - 2.0, 118.0);
+        canvas.fill_rounded_rect(stage, radius::CARD - 1.0, pal.surface_sunken);
+
+        let buddy_scale = 1.6;
+        let box_w = buddy::SIZE * buddy_scale;
+        let box_origin = Point::new(stage.mid_x() - box_w * 0.5, stage.y + 18.0);
+        render_buddy(
+            &mut canvas,
+            BuddyDrawParams {
+                box_origin,
+                state,
+                mic_level: 0.65,
+                time,
+                breath: 0.0,
+                burst_elapsed: (state == BuddyState::Done).then_some(0.22),
+                scale: buddy_scale,
+                tilt_deg: 0.0,
+                scheme,
+                a11y,
+            },
+        );
+
+        if state != BuddyState::Idle {
+            let text_w = measure_text(pill_text, typography::LABEL.size);
+            let pw = (10.0 + 6.0 + 7.0 + text_w + 7.0 + 18.0 + 4.0).min(card_w - 8.0);
+            let ph = 26.0;
+            let frame = Rect::new(stage.mid_x() - pw * 0.5, stage.y + 82.0, pw, ph);
+            let layout = PillLayout::Label {
+                frame,
+                dot_center: Point::new(frame.x + 13.0, frame.mid_y()),
+                stop_btn: Rect::new(frame.max_x() - 22.0, frame.y + 4.0, 18.0, 18.0),
+            };
+            render_label_pill(&mut canvas, layout, state, pill_text, time, scheme, a11y);
+        }
+
+        canvas.draw_text(
+            heading,
+            Point::new(card.x + 10.0, card.y + 128.0),
+            typography::HEADLINE,
+            pal.ink,
+        );
+        canvas.draw_text(
+            subtitle,
+            Point::new(card.x + 10.0, card.y + 146.0),
+            typography::CAPTION,
+            pal.ink2,
+        );
+    }
+    canvas
+}
+
+/// Render a full `--shot overlay` / `overlay-demo` composite showcase in Light or Dark:
+/// - Top row: all 7 visible Buddy states (`BuddySheetView`)
+/// - Bottom-left stage: Altitude backdrop + Bezier flight with 12 trail dots + click ripple + Speech Bubble
+/// - Bottom-right stage: Altitude backdrop + Buddy parked on Search button + active Confirmation Pill
+pub fn render_overlay_showcase(scheme: ColorScheme, a11y: AccessibilitySettings, scale: f64) -> Canvas {
+    let pal = palette::resolve(scheme);
+    let sheet = render_buddy_sheet(scheme, a11y, 0.35, scale);
+    let stage_w = ((sheet.logical_width - 44.0) * 0.5).floor() as u32;
+    let stage_h = 320u32;
+    let pad = 16.0;
+    let gap = 12.0;
+    let total_w = sheet.logical_width.round() as u32;
+    let total_h = (sheet.logical_height + gap + stage_h as f64 + pad).round() as u32;
+
+    let mut out = Canvas::new(total_w, total_h, scale);
+    out.fill_solid(pal.surface_sunken);
+    out.blit(&sheet, 0.0, 0.0);
+
+    // Bottom-left stage: mid-flight trail + landing ripple + speech bubble.
+    let mut left_stage = Canvas::new(stage_w, stage_h, scale);
+    render_demo_stage_backdrop(&mut left_stage, "Jev", "Results for Jev");
+    let mut m_left = BuddyModel::new(Point::new(70.0, 220.0), 0.0);
+    m_left.follow_pointer = false;
+    m_left.set_label("Working", Some("Typing in Search"), 0.1);
+    m_left.click_ripple(Point::new(172.0, 128.0), 0.35);
+    m_left.fly(Point::new(280.0, 132.0), 0.20);
+    // Advance mid-flight so all 12 trail dots and tilt are visible.
+    m_left.advance(Point::new(70.0, 220.0), 0.52);
+    m_left.say("Found Jev. One result.", 0.0);
+    render_overlay_frame(&mut left_stage, &m_left, Point::ZERO, scheme, a11y);
+
+    // Bottom-right stage: Confirmation Pill over Search button target.
+    let mut right_stage = Canvas::new(stage_w, stage_h, scale);
+    render_demo_stage_backdrop(&mut right_stage, "Jev", "No search yet");
+    let mut m_right = BuddyModel::new(Point::new(286.0, 108.0), 0.0);
+    m_right.follow_pointer = false;
+    m_right.pose.tip = Point::new(304.0, 128.0);
+    m_right.request_confirm("demo-1", "Press Search", 5.0, 0.0);
+    m_right.advance(Point::new(304.0, 128.0), 1.8);
+    render_overlay_frame(&mut right_stage, &m_right, Point::ZERO, scheme, a11y);
+
+    let row_y = sheet.logical_height + gap * 0.5;
+    let right_x = total_w as f64 - pad - stage_w as f64;
+    out.blit(&left_stage, pad, row_y);
+    out.blit(&right_stage, right_x, row_y);
+    out.stroke_rounded_rect(
+        Rect::new(pad, row_y, stage_w as f64, stage_h as f64),
+        radius::CARD,
+        1.0,
+        pal.hairline,
+    );
+    out.stroke_rounded_rect(
+        Rect::new(right_x, row_y, stage_w as f64, stage_h as f64),
+        radius::CARD,
+        1.0,
+        pal.hairline,
+    );
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Rust PNG Encoder (Zero External Crates)
+// ---------------------------------------------------------------------------
+
+/// Encode `canvas` as a spec-compliant 8-bit RGBA PNG byte vector using
+/// uncompressed RFC 1951 DEFLATE stored blocks inside an RFC 1950 zlib stream.
+pub fn encode_png(canvas: &Canvas) -> Vec<u8> {
+    let straight = canvas.to_straight_rgba();
+    let row_bytes = (canvas.width as usize) * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (canvas.height as usize));
+    for y in 0..(canvas.height as usize) {
+        raw.push(0u8); // Filter type 0 (None)
+        let start = y * row_bytes;
+        raw.extend_from_slice(&straight[start..start + row_bytes]);
+    }
+    let idat = zlib_stored(&raw);
+
+    let mut png = Vec::with_capacity(64 + idat.len());
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&canvas.width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&canvas.height.to_be_bytes());
+    ihdr[8] = 8; // Bit depth
+    ihdr[9] = 6; // Color type: RGBA
+    ihdr[10] = 0; // Compression
+    ihdr[11] = 0; // Filter
+    ihdr[12] = 0; // Interlace
+    write_png_chunk(&mut png, *b"IHDR", &ihdr);
+    write_png_chunk(&mut png, *b"IDAT", &idat);
+    write_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+/// Encode and write `canvas` as a PNG file to `path`.
+pub fn write_png(canvas: &Canvas, path: &Path) -> io::Result<()> {
+    std::fs::write(path, encode_png(canvas))
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_two(&chunk_type, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    const MAX_BLOCK: usize = 65_535;
+    let block_count = data.len().div_ceil(MAX_BLOCK).max(1);
+    let mut out = Vec::with_capacity(2 + data.len() + block_count * 5 + 4);
+    // RFC 1950 header: CMF=0x78 (DEFLATE, 32K window), FLG=0x01 (FCHECK makes 0x7801 % 31 == 0).
+    out.push(0x78);
+    out.push(0x01);
+
+    if data.is_empty() {
+        out.push(0x01); // BFINAL=1, BTYPE=00
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(!0u16).to_le_bytes());
+    } else {
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + MAX_BLOCK).min(data.len());
+            let is_final = end == data.len();
+            let len = (end - offset) as u16;
+            out.push(if is_final { 0x01 } else { 0x00 });
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(&data[offset..end]);
+            offset = end;
+        }
+    }
+
+    let adler = adler32(data);
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
+/// IEEE 802.3 CRC-32 over two contiguous slices (`chunk_type` + `data`).
+pub fn crc32_two(head: &[u8], body: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in head.iter().chain(body.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}

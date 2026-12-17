@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
 
@@ -202,7 +203,9 @@ def test_doctor_names_the_selected_model_and_its_key(monkeypatch):
         "Selected model: openrouter:x/y. FAIL: its key OPENROUTER_API_KEY is NOT set in this terminal, "
         "so every request to a brain started here fails."
     )
-    assert "saved in the Keychain" in lines[1] and "only to the brain the app starts" in lines[1]
+    store = "Windows Credential Manager" if sys.platform == "win32" else "the Keychain"
+    app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
+    assert f"saved in {store}" in lines[1] and "only to the brain the app starts" in lines[1]
 
     monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_OR_KEY)
     lines = selected_key_report(Config(provider="openrouter:x/y"), *app_selection(_Run("OpenRouter", False)))
@@ -212,7 +215,7 @@ def test_doctor_names_the_selected_model_and_its_key(monkeypatch):
 
     assert selected_key_report(Config(provider="fake:demo"), *app_selection(_Run("Demo", True))) == [
         "Selected model: fake:demo (needs no key)",
-        "Freefall.app uses Demo, which needs no key.",
+        f"{app_label} uses Demo, which needs no key.",
     ]
     assert app_selection(_Run(None, True)) == (None, None)  # app never opened
 

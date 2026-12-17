@@ -1,49 +1,119 @@
-//! Input. Background mode: window messages posted to the bound target only
-//! (the window under the point, or the target's focused window), checked
-//! against the target's pid and start time; the pointer never moves.
-//! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
-//! refused while the user holds a modifier (keys the agent holds aside), kept
-//! on the target's window in Private mode; what the agent holds is tracked
-//! and released (`keys::drive`, `Input::release_all`).
+//! Input. Background mode: verified `press ctrl+a` → next `type` in-place
+//! replacement (`background::verify_select_all` / `replace_selection`), or
+//! window messages posted to the bound target only (the window under the point,
+//! or the target's focused window), checked against the target's pid and start
+//! time; the pointer never moves.
+//! Drive mode: refused-chord guard (`hooks::refused_chord` /
+//! `modified_type_refused`), front-to-back z-order `click_stack` / `off_target`
+//! (respecting `OwnWindows::shared()` and never leaking third-party app names
+//! on the wire), modifier guard, and `SendInput` records tagged with
+//! `EVENT_TAG` in `dwExtraInfo`; what the agent holds is tracked and released
+//! (`keys::drive`, `Input::release_all`).
+//! `open` and `copy` route through `open_target::plan_open` / `win::open`.
 
-use std::time::Duration;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{CommandImage, Mode, Point};
+use freefall_client_core::serde_json::Value;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
+    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    GUITHREADINFO, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW,
+    GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
 };
+use windows::core::BSTR;
 
-use super::{monitor, probe};
-use crate::background::{self, Msg};
+use super::{monitor, open, probe};
+use crate::background::{self, Msg, TextFieldOps, TextRange};
+use crate::exec::{self, BackgroundRoute, SelectAllFlow};
 use crate::keys::{self, EXTRA_INFO, Record};
+use crate::open_target;
 use crate::winlist;
 
-/// Holds what the agent holds down in drive mode, so the modifier guard
-/// skips it and `release_all` lets go of it.
+/// Win32 Edit/RichEdit message & style constants for Background `TextFieldOps`.
+const EM_REPLACESEL: u32 = 0x00C2;
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+const ES_PASSWORD: u32 = 0x0020;
+const ES_READONLY: u32 = 0x0800;
+const FIELD_MSG_TIMEOUT_MS: u32 = 200;
+/// Cap on `WM_GETTEXTLENGTH` reads so a pathological control cannot OOM.
+const MAX_FIELD_UTF16: usize = 1 << 20;
+/// How long Private Drive waits for the target app to finish coming forward
+/// before keyboard input (spec §8.4, matching macOS `frontmostWait = 0.5s`).
+const FRONTMOST_WAIT: Duration = Duration::from_millis(500);
+const FRONTMOST_POLL: Duration = Duration::from_millis(20);
+
+/// Holds what the agent holds down in drive mode (so the modifier guard skips
+/// it and `release_all` lets go of it), plus one-shot Background select-all
+/// state and the Private target binding for `open`.
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    /// Bound app instance in Private mode (`None` in full-screen sessions).
+    bound: Option<TargetBinding>,
+    /// One-shot `SelectedAll` tracker across sequential commands (spec §8.3).
+    select_all: SelectAllFlow,
+    /// Lazily created UIA client for Background `TextFieldOps`.
+    uia: Option<IUIAutomation>,
+    /// Local-only diagnostic note from the last Private Drive off-target block
+    /// (never sent to the brain).
+    last_local_note: Option<String>,
+}
+
+impl WinInput {
+    pub fn new(bound: Option<TargetBinding>) -> Self {
+        Self {
+            bound,
+            ..Self::default()
+        }
+    }
+
+    /// Local-only note from the most recent `off_target_window` refusal (e.g.
+    /// `"Blocked by Freefall"`), for local UI/diagnostics only.
+    pub fn last_local_note(&self) -> Option<&str> {
+        self.last_local_note.as_deref()
+    }
+
+    fn uia_client(&mut self) -> Option<&IUIAutomation> {
+        if self.uia.is_none() {
+            // SAFETY: COM is initialized (MTA) by `win::init` on this thread.
+            self.uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+        }
+        self.uia.as_ref()
+    }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
 }
 
-/// The window is the bound instance's (same pid, same start time).
+/// The window is the bound instance's (same pid, same start time). Handles both
+/// classic Win32 windows/child controls and Store app `ApplicationFrameWindow`s.
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
-    !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
+    if h.0.is_null() {
+        return false;
+    }
+    let pid_ok = probe::pid_of(h) == target.pid || probe::owner_of(h).0 == target.pid;
+    pid_ok && probe::start_time(target.pid) == Some(target.start_time)
 }
 
 /// The target's control that takes keys: the thread's focus window; when
@@ -83,66 +153,352 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
-    let msgs = background::messages(events)?;
-    let mut focus: Option<HWND> = None;
-    for m in msgs {
-        match m {
-            Msg::Mouse { msg, x, y, wparam } => {
-                let screen = POINT {
-                    x: x.floor() as i32,
-                    y: y.floor() as i32,
-                };
-                // SAFETY: plain queries; the result is checked before use.
-                let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
-                    return Err("off_target_window".into());
-                }
-                let mut client = screen;
-                // SAFETY: valid window and out pointer.
-                unsafe {
-                    let _ = ScreenToClient(h, &mut client);
-                }
-                post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
-            }
-            Msg::Wheel { msg, x, y, delta } => {
-                let screen = POINT {
-                    x: x.floor() as i32,
-                    y: y.floor() as i32,
-                };
-                // SAFETY: as above.
-                let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
-                    return Err("off_target_window".into());
-                }
-                post(
-                    h,
-                    msg,
-                    ((delta as u16) as usize) << 16,
-                    background::point_lparam(screen.x, screen.y),
-                )?;
-            }
-            Msg::Key { msg, vk } => {
-                let h = match focus {
-                    Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
-                };
-                // SAFETY: a pure mapping call.
-                let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
-                let extended = keys::EXTENDED_VKS.contains(&vk);
-                post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
-            }
-            Msg::Char { unit } => {
-                let h = match focus {
-                    Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
-                };
-                post(h, background::WM_CHAR, unit as usize, 1)?;
-            }
-            Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
+// ---------------------------------------------------------------------------
+// Background `TextFieldOps` (spec §8.3: verified Ctrl+A + in-place replace)
+// ---------------------------------------------------------------------------
+
+fn is_edit_class(class: &str) -> bool {
+    let low = class.to_ascii_lowercase();
+    low == "edit" || low.contains("richedit")
+}
+
+fn send_timeout(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<usize> {
+    let mut out = 0usize;
+    // SAFETY: callers supply valid message parameters for `h`; `SMTO_ABORTIFHUNG`
+    // guarantees a hung target window cannot stall the session loop.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            h,
+            msg,
+            WPARAM(wparam),
+            LPARAM(lparam),
+            SMTO_ABORTIFHUNG,
+            FIELD_MSG_TIMEOUT_MS,
+            Some(&mut out),
+        )
+    };
+    (ok.0 != 0).then_some(out)
+}
+
+/// Live Windows text control behind [`TextFieldOps`]: uses UIA `ValuePattern` /
+/// `TextPattern` with `EM_GETSEL` / `EM_SETSEL` / `EM_REPLACESEL` support for
+/// classic Win32 Edit and RichEdit controls.
+struct WinTextField {
+    target: TargetBinding,
+    hwnd: HWND,
+    is_edit: bool,
+    uia_el: Option<IUIAutomationElement>,
+}
+
+impl WinTextField {
+    fn open(uia: Option<&IUIAutomation>, target: TargetBinding, hwnd: HWND) -> Self {
+        let is_edit = is_edit_class(&probe::class_name(hwnd));
+        // SAFETY: UIA lookup on a live window handle owned by `target`.
+        let uia_el = uia.and_then(|u| unsafe { u.ElementFromHandle(hwnd) }.ok());
+        Self {
+            target,
+            hwnd,
+            is_edit,
+            uia_el,
         }
     }
-    Ok("pid-events")
+
+    fn value_pattern(&self) -> Option<IUIAutomationValuePattern> {
+        let el = self.uia_el.as_ref()?;
+        // SAFETY: pattern query on a live UIA element.
+        unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.ok()
+    }
+
+    fn text_pattern(&self) -> Option<IUIAutomationTextPattern> {
+        let el = self.uia_el.as_ref()?;
+        // SAFETY: pattern query on a live UIA element.
+        unsafe { el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.ok()
+    }
+
+    fn has_writable_value_pattern(&self) -> bool {
+        let Some(vp) = self.value_pattern() else {
+            return false;
+        };
+        // SAFETY: read-only property query on a live ValuePattern.
+        !unsafe { vp.CurrentIsReadOnly() }.map(|b| b.as_bool()).unwrap_or(true)
+    }
+}
+
+impl TextFieldOps for WinTextField {
+    fn is_secure(&self) -> bool {
+        // SAFETY: read-only style read on `self.hwnd`.
+        let style = unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) } as u32;
+        if (style & ES_PASSWORD) != 0 {
+            return true;
+        }
+        if self.is_edit && send_timeout(self.hwnd, EM_GETPASSWORDCHAR, 0, 0).is_some_and(|ch| ch != 0) {
+            return true;
+        }
+        match &self.uia_el {
+            // Fail closed if UIA reports password OR cannot answer `IsPassword`.
+            Some(el) => unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(true),
+            // No UIA element: only trust classic Edit controls checked above.
+            None => !self.is_edit,
+        }
+    }
+
+    fn is_editable(&self) -> bool {
+        // SAFETY: read-only enabled/style queries on `self.hwnd`.
+        if !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
+            return false;
+        }
+        if self.is_edit {
+            let style = unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) } as u32;
+            if (style & ES_READONLY) != 0 {
+                return false;
+            }
+        }
+        if let Some(el) = &self.uia_el {
+            // SAFETY: read-only UIA queries on a live element.
+            if unsafe { el.CurrentIsEnabled() }.map(|b| b.as_bool()) == Ok(false) {
+                return false;
+            }
+            if let Some(vp) = self.value_pattern() {
+                return !unsafe { vp.CurrentIsReadOnly() }.map(|b| b.as_bool()).unwrap_or(true);
+            }
+            if self.text_pattern().is_some() {
+                return unsafe { el.CurrentControlType() }.is_ok_and(|ct| {
+                    ct == UIA_EditControlTypeId || ct == UIA_DocumentControlTypeId || ct == UIA_ComboBoxControlTypeId
+                });
+            }
+        }
+        self.is_edit
+    }
+
+    fn matches_focus(&self, pid: u32, start_time: u64, hwnd: isize) -> bool {
+        pid == self.target.pid
+            && start_time == self.target.start_time
+            && hwnd == self.hwnd.0 as isize
+            && owned_by(self.hwnd, self.target)
+            && focus_window(self.target).is_ok_and(|h| h.0 as isize == hwnd)
+    }
+
+    fn read_value(&self) -> Option<String> {
+        if self.is_secure() {
+            return None;
+        }
+        if let Some(vp) = self.value_pattern() {
+            // SAFETY: live ValuePattern read on a confirmed non-password control.
+            if let Ok(v) = unsafe { vp.CurrentValue() } {
+                return Some(v.to_string());
+            }
+        }
+        if let Some(tp) = self.text_pattern() {
+            // SAFETY: live TextPattern read on a confirmed non-password control.
+            if let Ok(doc) = unsafe { tp.DocumentRange() }
+                && let Ok(v) = unsafe { doc.GetText(-1) }
+            {
+                return Some(v.to_string());
+            }
+        }
+        if !self.is_edit {
+            return None;
+        }
+        let len = send_timeout(self.hwnd, WM_GETTEXTLENGTH, 0, 0)?;
+        if len > MAX_FIELD_UTF16 {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let got = send_timeout(self.hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)?;
+        let n = got.min(len);
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+
+    fn read_selection(&self) -> Option<TextRange> {
+        if self.is_secure() {
+            return None;
+        }
+        if self.is_edit {
+            let mut start = u32::MAX;
+            let mut end = u32::MAX;
+            if send_timeout(
+                self.hwnd,
+                background::EM_GETSEL,
+                &mut start as *mut u32 as usize,
+                &mut end as *mut u32 as isize,
+            )
+            .is_some()
+                && start != u32::MAX
+                && end != u32::MAX
+                && end >= start
+            {
+                return Some(TextRange {
+                    start: start as usize,
+                    len: (end - start) as usize,
+                });
+            }
+        }
+        let tp = self.text_pattern()?;
+        // SAFETY: live TextPattern selection read on a confirmed non-password control.
+        unsafe {
+            let doc = tp.DocumentRange().ok()?;
+            let sel = tp.GetSelection().ok()?;
+            if sel.Length().ok()? < 1 {
+                return None;
+            }
+            let r = sel.GetElement(0).ok()?;
+            let at_start = r
+                .CompareEndpoints(TextPatternRangeEndpoint_Start, &doc, TextPatternRangeEndpoint_Start)
+                .ok()?
+                == 0;
+            let at_end = r
+                .CompareEndpoints(TextPatternRangeEndpoint_End, &doc, TextPatternRangeEndpoint_End)
+                .ok()?
+                == 0;
+            let doc_len = self.read_value()?.encode_utf16().count();
+            if at_start && at_end {
+                return Some(TextRange { start: 0, len: doc_len });
+            }
+            let sel_len = r.GetText(-1).ok()?.to_string().encode_utf16().count();
+            Some(TextRange {
+                start: if at_start { 0 } else { 1 },
+                len: if at_start {
+                    sel_len.min(doc_len.saturating_sub(1))
+                } else {
+                    sel_len
+                },
+            })
+        }
+    }
+
+    fn select_all(&mut self, _len_utf16: usize) -> bool {
+        if self.is_secure() {
+            return false;
+        }
+        if self.is_edit && send_timeout(self.hwnd, background::EM_SETSEL, 0, -1).is_some() {
+            return true;
+        }
+        if let Some(tp) = self.text_pattern() {
+            // SAFETY: selects full range on a live non-password TextPattern control.
+            if let Ok(doc) = unsafe { tp.DocumentRange() }
+                && unsafe { doc.Select() }.is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn set_selected_text(&mut self, text: &str) -> bool {
+        if self.is_secure() || self.has_writable_value_pattern() {
+            // Prefer UIA `ValuePattern.SetValue` (`via: ax-value`) when available (spec §8.3).
+            return false;
+        }
+        if !self.is_edit {
+            return false;
+        }
+        let wide: Vec<u16> = OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect();
+        send_timeout(self.hwnd, EM_REPLACESEL, 1, wide.as_ptr() as isize).is_some()
+    }
+
+    fn set_value(&mut self, text: &str) -> bool {
+        if self.is_secure() {
+            return false;
+        }
+        let Some(vp) = self.value_pattern() else {
+            return false;
+        };
+        // SAFETY: live writable ValuePattern on a confirmed non-password control.
+        if unsafe { vp.CurrentIsReadOnly() }.map(|b| b.as_bool()).unwrap_or(true) {
+            return false;
+        }
+        unsafe { vp.SetValue(&BSTR::from(text)) }.is_ok()
+    }
+}
+
+impl WinInput {
+    fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        match self.select_all.route(events, self.held.is_empty()) {
+            BackgroundRoute::SelectAll => {
+                let h = focus_window(target)?;
+                let uia = self.uia_client().cloned();
+                let mut field = WinTextField::open(uia.as_ref(), target, h);
+                let token = background::verify_select_all(target, h.0 as isize, &mut field)?;
+                self.select_all.arm(token);
+                return Ok("ax-select-all");
+            }
+            BackgroundRoute::Replace { token, text } => {
+                let h = probe::hwnd(token.hwnd);
+                let uia = self.uia_client().cloned();
+                let mut field = WinTextField::open(uia.as_ref(), target, h);
+                return background::replace_selection(
+                    &token,
+                    &text,
+                    target,
+                    self.held.is_empty(),
+                    &mut field,
+                    background::AX_TYPE_SETTLE_TIMEOUT_MS,
+                    &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+                );
+            }
+            BackgroundRoute::Messages => {}
+        }
+        exec::refused_input(events, &self.held.names(), true)?;
+        let msgs = background::messages(events)?;
+        let mut focus: Option<HWND> = None;
+        for m in msgs {
+            match m {
+                Msg::Mouse { msg, x, y, wparam } => {
+                    let screen = POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    };
+                    // SAFETY: plain queries; the result is checked before use.
+                    let h = unsafe { WindowFromPoint(screen) };
+                    if !owned_by(h, target) {
+                        return Err("off_target_window".into());
+                    }
+                    let mut client = screen;
+                    // SAFETY: valid window and out pointer.
+                    unsafe {
+                        let _ = ScreenToClient(h, &mut client);
+                    }
+                    post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+                }
+                Msg::Wheel { msg, x, y, delta } => {
+                    let screen = POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    };
+                    // SAFETY: as above.
+                    let h = unsafe { WindowFromPoint(screen) };
+                    if !owned_by(h, target) {
+                        return Err("off_target_window".into());
+                    }
+                    post(
+                        h,
+                        msg,
+                        ((delta as u16) as usize) << 16,
+                        background::point_lparam(screen.x, screen.y),
+                    )?;
+                }
+                Msg::Key { msg, vk } => {
+                    let h = match focus {
+                        Some(h) => h,
+                        None => *focus.insert(focus_window(target)?),
+                    };
+                    // SAFETY: a pure mapping call.
+                    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+                    let extended = keys::EXTENDED_VKS.contains(&vk);
+                    post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                }
+                Msg::Char { unit } => {
+                    let h = match focus {
+                        Some(h) => h,
+                        None => *focus.insert(focus_window(target)?),
+                    };
+                    post(h, background::WM_CHAR, unit as usize, 1)?;
+                }
+                Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
+            }
+        }
+        Ok("pid-events")
+    }
 }
 
 fn input(r: &Record) -> Option<INPUT> {
@@ -209,40 +565,79 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
+/// Wait briefly (`FRONTMOST_WAIT`) for `target` to own the foreground window
+/// before sending Private Drive keyboard events (spec §8.4).
+fn wait_target_front(target: TargetBinding) -> bool {
+    let deadline = Instant::now() + FRONTMOST_WAIT;
+    loop {
+        // SAFETY: plain read of the foreground window handle.
+        let front = unsafe { GetForegroundWindow() };
+        if owned_by(front, target) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(FRONTMOST_POLL);
+    }
+}
+
+fn target_display_name(target: TargetBinding) -> String {
+    probe::image_path(target.pid)
+        .map(|p| {
+            let base = p.rsplit(['\\', '/']).next().unwrap_or(&p);
+            if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+                base[..base.len() - 4].to_string()
+            } else {
+                base.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "the target app".into())
+}
+
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        self.select_all.clear();
+        // Check refused session / app-only chords and modified-type BEFORE any OS call.
+        exec::refused_input(events, &self.held.names(), target.is_some())?;
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
         if let Some(target) = target {
-            // Private mode: the pointer and the keys stay on the bound app,
-            // as in background mode. Checked before anything is sent.
+            self.last_local_note = None;
+            // Private mode: front-to-back z-order `click_stack` (including
+            // `OwnWindows::shared()` interactive rects on top and skipping
+            // click-through overlays), plus foreground check for keys.
             let mut cursor = POINT::default();
-            // SAFETY: plain reads; results are checked before use.
-            let (cursor, front) = unsafe {
+            // SAFETY: plain read of the cursor position.
+            unsafe {
                 let _ = GetCursorPos(&mut cursor);
-                (cursor, GetForegroundWindow())
+            }
+            let keys_on_target = if exec::has_key_input(events) {
+                wait_target_front(target)
+            } else {
+                // SAFETY: plain read of the foreground window handle.
+                owned_by(unsafe { GetForegroundWindow() }, target)
             };
-            let on_target = |x: f64, y: f64| {
-                // SAFETY: a plain query; the window is checked against the target.
-                owned_by(
-                    unsafe {
-                        WindowFromPoint(POINT {
-                            x: x.floor() as i32,
-                            y: y.floor() as i32,
-                        })
-                    },
-                    target,
-                )
-            };
-            keys::require_on_target(
+            let windows = probe::click_windows();
+            let own = background::own_window_snapshot();
+            let target_name = target_display_name(target);
+            if let Err(report) = exec::check_drive_private(
                 events,
+                &windows,
+                target,
+                &target_name,
+                std::process::id(),
+                &own,
                 (cursor.x as f64, cursor.y as f64),
-                &on_target,
-                owned_by(front, target),
-            )?;
+                keys_on_target,
+            ) {
+                self.last_local_note = report.local_note;
+                return Err(report.wire_error);
+            }
         }
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
@@ -287,7 +682,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background => self.background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
@@ -298,11 +693,53 @@ impl Input for WinInput {
     }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.select_all.clear();
         self.release_with(keys::release_records)
     }
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.select_all.clear();
         self.release_with(keys::let_go_records)
+    }
+
+    fn begin_command(&mut self) {
+        self.select_all.begin_command();
+    }
+
+    fn open(&mut self, target: &str, mode: Mode, private: Option<&str>) -> Result<Value, String> {
+        let known = open::known_folders();
+        let catalog = open::discover_apps();
+        let bound = private.map(|name| {
+            let exe = self.bound.and_then(|b| probe::image_path(b.pid)).or_else(|| {
+                match open_target::resolve_app(name, &catalog) {
+                    Ok(open_target::OpenTarget::App { path, .. }) => Some(path),
+                    _ => None,
+                }
+            });
+            exec::bound_target(name, exe, &open::is_registered_browser)
+        });
+        exec::run_open(
+            target,
+            mode,
+            bound.as_ref(),
+            &known,
+            &open::is_plain_folder,
+            &catalog,
+            open::launch,
+        )
+    }
+
+    fn copy(&mut self, image: &CommandImage, mode: Mode) -> Result<Value, String> {
+        exec::run_copy(image, mode, open::write_clipboard_png)
+    }
+
+    fn pointer(&self) -> Option<Point> {
+        let mut p = POINT::default();
+        // SAFETY: plain read of the cursor position.
+        unsafe { GetCursorPos(&mut p) }.ok().map(|()| Point {
+            x: p.x as f64,
+            y: p.y as f64,
+        })
     }
 }
 
