@@ -20,6 +20,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import _win32
 from .app_notes import FILE_NAME as NOTES_FILE
 
 TASKS_FILE = "tasks.sqlite"
@@ -70,7 +71,7 @@ def _privacy(folder: Path) -> tuple[str, str]:
     except OSError:
         return "missing", "not created yet"
     if sys.platform == "win32":
-        return "private", "your user profile's access rules apply"
+        return _win32.inspect_private_path(folder)
     if info.st_uid != os.getuid():
         return "shared", f"owned by user {info.st_uid}, not you"
     if info.st_mode & 0o077:

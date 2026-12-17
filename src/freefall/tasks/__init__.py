@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from .. import _win32
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -51,7 +54,16 @@ class TaskStore:
         in_memory = str(path) == ":memory:"
         if not in_memory:
             # Private like the brain's control socket, which shares this folder.
-            Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            parent = Path(path).parent
+            if sys.platform == "win32":
+                try:
+                    parent.mkdir(parents=True, exist_ok=False)
+                except FileExistsError:
+                    pass
+                else:
+                    _win32.set_private_dacl(parent)
+            else:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path))
         self.db.executescript(SCHEMA)
         self.session = session

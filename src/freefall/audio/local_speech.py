@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.metadata
+import locale
 import os
 import shutil
 import sys
@@ -189,7 +190,21 @@ def model_dir(spec: str) -> Path:
 
 def other_copies() -> list[Path]:
     """Model folders of another app that may hold the same files (Handy)."""
-    return [Path.home() / "Library/Application Support/com.pais.handy/models"] if sys.platform == "darwin" else []
+    if sys.platform == "darwin":
+        return [Path.home() / "Library/Application Support/com.pais.handy/models"]
+    if sys.platform == "win32":
+        out: list[Path] = []
+        for var, fallback in (
+            ("APPDATA", Path.home() / "AppData/Roaming"),
+            ("LOCALAPPDATA", Path.home() / "AppData/Local"),
+        ):
+            raw = os.environ.get(var)
+            base = Path(raw) if raw else fallback
+            cand = base / "com.pais.handy" / "models"
+            if cand not in out:
+                out.append(cand)
+        return out
+    return []
 
 
 def python_supported() -> bool:
@@ -319,6 +334,21 @@ def remove(spec: str) -> None:
         raise LocalSpeechError(f"Cannot remove the speech model: {exc.strerror or exc}") from exc
 
 
+_WIN_LANG_NAMES = {
+    "english": "en",
+    "german": "de",
+    "spanish": "es",
+    "french": "fr",
+    "italian": "it",
+    "portuguese": "pt",
+    "dutch": "nl",
+    "japanese": "ja",
+    "korean": "ko",
+    "chinese": "zh",
+    "arabic": "ar",
+}
+
+
 def language(supported: tuple[str, ...]) -> str:
     """The user's first preferred language the model knows, else its first."""
     wanted = [os.environ.get("FREEFALL_SPEECH_LANGUAGE", "")]
@@ -329,9 +359,19 @@ def language(supported: tuple[str, ...]) -> str:
             wanted += list(NSLocale.preferredLanguages())
         except ImportError:
             pass
+    elif sys.platform == "win32":
+        from .. import _win32
+
+        win_locale = _win32.user_locale_name()
+        if win_locale:
+            wanted.append(win_locale)
+        loc = locale.getlocale()[0]
+        if loc:
+            wanted.append(loc)
     wanted.append(os.environ.get("LANG", ""))
     for tag in wanted:
         code = tag.replace("_", "-").split("-")[0].lower()
+        code = _WIN_LANG_NAMES.get(code, code)
         if code in supported:
             return code
     return supported[0]

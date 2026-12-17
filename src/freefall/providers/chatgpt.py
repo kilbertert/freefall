@@ -40,13 +40,15 @@ import atexit
 import json
 import os
 import re
+import signal
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
-from .. import __version__
+from .. import _win32, __version__
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
@@ -166,11 +168,92 @@ def codex_error(prefix: str, err: Any, model: str | None) -> str:
 # to is as trusted as a root-owned one. Homebrew's /opt/homebrew/bin is admin-writable.
 _TRUSTED_GIDS = {0, 80}  # wheel, admin
 _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+_WIN_ALLOWED_EXTS = (".exe", ".cmd", ".bat", ".com")
+_WIN_CMD_EXTS = frozenset({".cmd", ".bat"})
+_WIN_CMD_UNSAFE = re.compile(r"[&|<>^%\r\n\x00]")
+
+
+def _is_unc_path(raw: str) -> bool:
+    norm = raw.replace("/", "\\")
+    if norm.startswith("\\\\?\\UNC\\"):
+        return True
+    if norm.startswith("\\\\?\\") or norm.startswith("\\\\.\\"):
+        return False
+    return norm.startswith("\\\\")
+
+
+def _is_abs_path(entry: str) -> bool:
+    if not entry:
+        return False
+    if sys.platform == "win32":
+        if _is_unc_path(entry):
+            return False
+        if entry.startswith("\\"):
+            return False
+        if len(entry) >= 2 and entry[1] == ":" and entry[0].isalpha():
+            return len(entry) >= 3 and entry[2] in ("\\", "/")
+        if os.name == "nt":
+            return False
+        return entry.startswith("/")
+    return Path(entry).is_absolute()
+
+
+def _win_exec_exts(env: dict[str, str] | None = None) -> tuple[str, ...]:
+    raw = ""
+    if env:
+        raw = env.get("PATHEXT") or next((v for k, v in env.items() if k.upper() == "PATHEXT"), "")
+    if raw:
+        exts = []
+        for item in raw.split(";"):
+            ext = item.strip().lower()
+            if ext in _WIN_ALLOWED_EXTS and ext not in exts:
+                exts.append(ext)
+        if exts:
+            return tuple(exts)
+    return _WIN_ALLOWED_EXTS
+
+
+def _system_path(env: dict[str, str]) -> list[str]:
+    if sys.platform == "win32":
+        root = env.get("SYSTEMROOT") or env.get("SystemRoot") or env.get("WINDIR") or env.get("windir") or ""
+        if not root:
+            return []
+        return [
+            os.path.join(root, "System32"),
+            root,
+            os.path.join(root, "System32", "Wbem"),
+        ]
+    return list(_SYSTEM_PATH)
 
 
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if sys.platform == "win32":
+        dirs = [
+            str(home / ".local" / "bin"),
+            str(home / "AppData" / "Roaming" / "npm"),
+            str(home / "AppData" / "Local" / "Programs"),
+            str(home / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links"),
+            str(home / ".bun" / "bin"),
+            str(home / ".volta" / "bin"),
+            str(home / ".cargo" / "bin"),
+        ]
+        for env_var, parts in (
+            ("APPDATA", ("npm",)),
+            ("LOCALAPPDATA", ("Programs",)),
+            ("LOCALAPPDATA", ("Microsoft", "WinGet", "Links")),
+            ("ProgramFiles", ("nodejs",)),
+            ("ProgramFiles", ("Codex",)),
+            ("ProgramFiles", ()),
+            ("ProgramFiles(x86)", ("nodejs",)),
+        ):
+            base = os.environ.get(env_var) or os.environ.get(env_var.upper())
+            if base:
+                cand = str(Path(base).joinpath(*parts))
+                if cand not in dirs:
+                    dirs.append(cand)
+        return dirs
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -185,7 +268,14 @@ def _candidate_dirs(home: Path) -> list[str]:
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
+    """File ownership checks require POSIX getuid or native Win32 security APIs."""
+    if sys.platform == "win32":
+        if _win32.win32_security_available():
+            return None
+        return (
+            "Freefall could not find a trusted Codex CLI because file ownership checks "
+            "are unavailable on this platform. Choose another provider."
+        )
     if not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
@@ -195,9 +285,11 @@ def ownership_issue() -> str | None:
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root/SYSTEM/Administrators or this user, not writable by others."""
     if ownership_issue():
         return False
+    if sys.platform == "win32":
+        return _win32.is_safe_owner(path)
     try:
         st = path.stat()
     except OSError:
@@ -212,13 +304,18 @@ def trusted_executable(path: str | Path) -> str | None:
     nobody but root, admins or this user can replace: the file, its folder,
     and the file and folder a symlink points to. Else None."""
     p = Path(path)
-    if not p.is_absolute():
+    if not _is_abs_path(str(p)):
         return None
     try:
         real = p.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if not real.is_file() or not os.access(real, os.X_OK):
+    if not real.is_file():
+        return None
+    if sys.platform == "win32":
+        if real.suffix.lower() not in _WIN_ALLOWED_EXTS or _is_unc_path(str(real)):
+            return None
+    elif not os.access(real, os.X_OK):
         return None
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
@@ -228,15 +325,33 @@ def trusted_executable(path: str | Path) -> str | None:
 def _path_dirs(env: dict[str, str]) -> list[str]:
     """PATH folders that may be searched: absolute only, never empty, relative or the current folder."""
     try:
-        cwd = os.path.realpath(os.getcwd())
+        cwd = os.path.normcase(os.path.realpath(os.getcwd()))
     except OSError:
         cwd = None
+    raw_path = env.get("PATH")
+    if raw_path is None and sys.platform == "win32":
+        raw_path = next((v for k, v in env.items() if k.upper() == "PATH"), "")
+    sep = ";" if sys.platform == "win32" else os.pathsep
     out = []
-    for entry in env.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
+    for entry in (raw_path or "").split(sep):
+        if not _is_abs_path(entry):
+            continue
+        if cwd is not None and os.path.normcase(os.path.realpath(entry)) == cwd:
             continue
         out.append(entry)
     return out
+
+
+def _find_in_folder(folder: str, binary: str, env: dict[str, str]) -> str | None:
+    if sys.platform == "win32":
+        if Path(binary).suffix.lower() in _WIN_ALLOWED_EXTS:
+            return trusted_executable(os.path.join(folder, binary))
+        for ext in _win_exec_exts(env):
+            found = trusted_executable(os.path.join(folder, binary + ext))
+            if found:
+                return found
+        return None
+    return trusted_executable(os.path.join(folder, binary))
 
 
 def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
@@ -254,13 +369,23 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
     if explicit:
         p = os.path.expanduser(explicit)
-        return trusted_executable(p) if os.path.isabs(p) else None
+        if not _is_abs_path(p):
+            return None
+        found = trusted_executable(p)
+        if found or sys.platform != "win32" or Path(p).suffix:
+            return found
+        for ext in _win_exec_exts(env):
+            found = trusted_executable(p + ext)
+            if found:
+                return found
+        return None
     seen: set[str] = set()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
-        if folder in seen or not _safe_owner(Path(folder)):
+        key = os.path.normcase(folder) if sys.platform == "win32" else folder
+        if key in seen or not _safe_owner(Path(folder)):
             continue
-        seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
+        seen.add(key)
+        found = _find_in_folder(folder, "codex", env)
         if found:
             return found
     return None
@@ -288,7 +413,24 @@ _ENV_KEEP = {
     "no_proxy",
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
+    # Windows runtime essentials (never API keys)
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "SYSTEMDRIVE",
+    "PROCESSOR_ARCHITECTURE",
 }
+_ENV_KEEP_UPPER = {k.upper() for k in _ENV_KEEP}
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -296,32 +438,69 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if sys.platform == "win32":
+        out = {k: v for k, v in env.items() if k.upper() in _ENV_KEEP_UPPER or k.upper().startswith("LC_")}
+    else:
+        out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
         *_candidate_dirs(home or Path.home()),
-        *_SYSTEM_PATH,
+        *_system_path(env),
     ]
     path: list[str] = []
+    seen: set[str] = set()
     for f in folders:
-        if f not in path and os.path.isdir(f) and _safe_owner(Path(f)):
+        key = os.path.normcase(f) if sys.platform == "win32" else f
+        if f and key not in seen and os.path.isdir(f) and _safe_owner(Path(f)):
+            seen.add(key)
             path.append(f)
-    out["PATH"] = os.pathsep.join(path)
+    sep = ";" if sys.platform == "win32" else os.pathsep
+    out["PATH"] = sep.join(path)
     return out
+
+
+def _spawn_argv(argv: list[str], env: dict[str, str] | None = None) -> list[str]:
+    """Prepare argv for process spawn. On Windows, run .cmd/.bat wrappers via
+    System32\\cmd.exe /d /c call so AutoRun is disabled, spaced paths with quoted
+    args do not trigger cmd.exe quote-stripping, and metacharacters are refused."""
+    if sys.platform != "win32" or not argv:
+        return argv
+    if Path(argv[0]).suffix.lower() not in _WIN_CMD_EXTS:
+        return argv
+    if any(_WIN_CMD_UNSAFE.search(part) for part in argv):
+        raise OSError("refusing unsafe characters in Windows batch command")
+    source = os.environ if env is None else env
+    root = (
+        source.get("SYSTEMROOT")
+        or source.get("SystemRoot")
+        or source.get("WINDIR")
+        or source.get("windir")
+        or os.environ.get("SYSTEMROOT")
+        or os.environ.get("SystemRoot")
+        or ""
+    )
+    if root:
+        comspec = os.path.join(root, "System32", "cmd.exe")
+    else:
+        comspec = source.get("COMSPEC") or os.environ.get("COMSPEC") or ""
+        if not comspec or not trusted_executable(comspec):
+            raise OSError("cannot locate a trusted Windows cmd.exe")
+    return [comspec, "/d", "/c", "call", *argv]
 
 
 def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
     """Run a Codex CLI command: trimmed environment, home folder as the working
     folder (no project config from wherever the brain was started)."""
     try:
+        env = child_env(argv[0])
         return subprocess.run(
-            argv,
+            _spawn_argv(argv, env),
             capture_output=True,
             text=True,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
-            env=child_env(argv[0]),
+            env=env,
             cwd=str(Path.home()),
         )
     except (OSError, subprocess.SubprocessError):
@@ -466,7 +645,7 @@ _LIVE_PIDS: set[int] = set()
 def _kill_leftovers() -> None:
     for pid in list(_LIVE_PIDS):
         try:
-            os.kill(pid, 15)
+            os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
 
@@ -483,8 +662,9 @@ class ProcessTransport(Transport):
 
     async def start(self) -> None:
         try:
+            spawn = _spawn_argv(self.argv, self.env)
             self.proc = await asyncio.create_subprocess_exec(
-                *self.argv,
+                *spawn,
                 cwd=self.cwd,
                 env=self.env,
                 stdin=asyncio.subprocess.PIPE,
@@ -776,7 +956,17 @@ class ChatGPTProvider:
     async def _client(self) -> CodexClient:
         argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
         if self.workdir:
-            Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            workdir = Path(self.workdir)
+            if sys.platform == "win32":
+                try:
+                    workdir.mkdir(parents=True, exist_ok=False)
+                except FileExistsError:
+                    pass
+                else:
+                    _win32.set_private_dacl(workdir)
+                _win32.ensure_private_dir(workdir, tighten_readonly=True)
+            else:
+                workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         client = await shared_client(argv, self.workdir, self._factory)
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")

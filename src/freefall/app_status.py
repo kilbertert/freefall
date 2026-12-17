@@ -1,18 +1,17 @@
-"""What Freefall.app itself is missing, for `freefall doctor`.
+"""What the Freefall desktop app itself is missing, for `freefall doctor`.
 
-`freefall doctor` runs in a terminal, and macOS gives that terminal its own
-permissions. After an install done by an AI agent, the grants often end up
-on the terminal while Freefall.app has none, and the app "does not take
-input". The app records its own grants in
-~/Library/Application Support/Freefall/readiness.json (written by
-FreefallCore/InputReadiness.swift at launch and on each request: no keys, no
-request text). This module reads that file and words the fixes for the app,
-not for the terminal.
+`freefall doctor` runs in a terminal, which has its own permissions and
+context. The desktop app records its own grants and readiness checks in
+`readiness.json` (on macOS: `~/Library/Application Support/Freefall/readiness.json`;
+on Windows: `%LOCALAPPDATA%\\Freefall\\readiness.json`; no keys, no request text).
+This module reads that file and words the fixes for the app, not for the terminal.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -21,13 +20,60 @@ STATUS_FILE = Path("Library/Application Support/Freefall/readiness.json")
 APP_PLACES = (Path("/Applications/Freefall.app"), Path("Applications/Freefall.app"))
 SETTINGS = "System Settings > Privacy & Security"
 
+WIN_STATUS_FILE = Path("AppData/Local/Freefall/readiness.json")
+WIN_APP_PLACES: tuple[Path, ...] = (
+    Path("Freefall/bin/Freefall.exe"),
+    Path("Freefall/bin/freefall-windows.exe"),
+)
+WIN_SETTINGS = "Settings > Privacy & security"
+
 
 def status_path(home: Path | None = None) -> Path:
+    if sys.platform == "win32":
+        if home is not None:
+            return home / WIN_STATUS_FILE
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            return Path(local) / "Freefall" / "readiness.json"
+        return Path.home() / WIN_STATUS_FILE
     return (home or Path.home()) / STATUS_FILE
 
 
+def _win_app_candidates(home: Path | None = None) -> list[Path]:
+    bases: list[Path] = []
+    if home is None:
+        pf = os.environ.get("ProgramFiles") or os.environ.get("PROGRAMFILES")
+        if pf:
+            bases.append(Path(pf))
+        local = os.environ.get("LOCALAPPDATA")
+        bases.append((Path(local) if local else Path.home() / "AppData/Local") / "Programs")
+    else:
+        bases.append(home / "AppData/Local/Programs")
+
+    out: list[Path] = []
+    for place in WIN_APP_PLACES:
+        if place.is_absolute():
+            out.append(place)
+    for base in bases:
+        for place in WIN_APP_PLACES:
+            if not place.is_absolute():
+                out.append(base / place)
+    return out
+
+
 def installed_app(home: Path | None = None) -> Path | None:
-    """Freefall.app in /Applications or ~/Applications, else None."""
+    """Installed Freefall desktop app (Freefall.app on macOS, Freefall.exe on Windows), else None."""
+    if sys.platform == "win32":
+        for path in _win_app_candidates(home):
+            if path.is_file():
+                return path
+        # Preserve macOS .app fixture detection when cross-platform tests pass a synthetic .app folder.
+        base_home = home or Path.home()
+        for place in APP_PLACES:
+            path = place if place.is_absolute() else base_home / place
+            if path.is_dir():
+                return path
+        return None
     home = home or Path.home()
     for place in APP_PLACES:
         path = place if place.is_absolute() else home / place
@@ -73,9 +119,58 @@ MIC_WORDS = {
 }
 
 
+def _use_windows_wording(status: dict | None, app: Path | None) -> bool:
+    if sys.platform != "win32":
+        return False
+    if status is not None and str(status.get("app_path") or "").endswith(".app"):
+        return False
+    if status is None and app is not None and app.suffix == ".app":
+        return False
+    return True
+
+
+def _report_windows(status: dict | None, app: Path | None, now: float) -> tuple[list[str], list[str]]:
+    if status is None:
+        if app is None:
+            return ["Freefall for Windows: not found in Program Files or LocalAppData (CLI only)."], []
+        return [f"Freefall at {app}: no check recorded yet."], [
+            "Open Freefall from the Start menu once so it records its own readiness, then run freefall doctor again."
+        ]
+    where = status.get("app_path") or (str(app) if app else "Freefall.exe")
+    lines = [f"Freefall's own readiness (recorded by the app {_age(status['checked_at'], now)}, {where}):"]
+    lines.append(f"  {'Screen capture':<22} {'ok' if status['screen_recording'] else 'MISSING'}")
+    lines.append(f"  {'Accessibility & input':<22} {'ok' if status['accessibility'] else 'MISSING'}")
+    lines.append(f"  {'Microphone':<22} {MIC_WORDS.get(status['microphone'], status['microphone'])}")
+    talk = status.get("talk_shortcut_problem")
+    lines.append(f"  {'Talk shortcut':<22} {'ok' if not talk else 'NOT WORKING: ' + str(talk)}")
+
+    fixes = []
+    if not status["screen_recording"]:
+        fixes.append(
+            "Freefall cannot capture the screen (Windows.Graphics.Capture unavailable or blocked). "
+            "Make sure you are in an interactive Windows desktop session (not Session 0) and "
+            "graphics drivers are up to date."
+        )
+    if not status["accessibility"]:
+        fixes.append(
+            "Freefall cannot inspect or control other apps (UI Automation or input hooks unavailable). "
+            "Restart Freefall; to control elevated (Administrator) apps, run Freefall as administrator."
+        )
+    if status["microphone"] == "denied":
+        fixes.append(
+            f"Freefall cannot hear you: microphone access is off in Windows. Open {WIN_SETTINGS} > Microphone "
+            "and enable desktop app access, or type your request instead."
+        )
+    if talk:
+        fixes.append(f"Freefall's talk shortcut does not work: {talk} Pick another in Freefall > Settings > Shortcuts.")
+    return lines, fixes
+
+
 def report(status: dict | None, app: Path | None, now: float | None = None) -> tuple[list[str], list[str]]:
-    """(lines to print, fixes) for Freefall.app's own permissions."""
+    """(lines to print, fixes) for the Freefall desktop app's own permissions/readiness."""
     now = time.time() if now is None else now
+    if _use_windows_wording(status, app):
+        return _report_windows(status, app, now)
     if status is None:
         if app is None:
             return ["Freefall.app: not found in /Applications or ~/Applications (CLI only)."], []
