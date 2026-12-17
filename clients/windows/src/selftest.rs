@@ -193,6 +193,24 @@ pub fn free_loopback_port() -> Result<u16, String> {
     Ok(port)
 }
 
+/// Choose the isolated HOME/FREEFALL_DATA_DIR for the self-test brain.
+/// On Unix, the brain's control socket (`<home>/.freefall/control-<port>.sock`)
+/// must stay within `sun_path`'s 108-byte limit, so when `out_dir/home` would
+/// overflow it we fall back to a short temporary folder and delete it on exit.
+fn isolated_home_dir(out_dir: &Path, port: u16) -> (PathBuf, bool) {
+    let local = out_dir.join("home");
+    #[cfg(not(windows))]
+    {
+        // `/.freefall/control-65535.sock` is 30 bytes; keep headroom below 104.
+        if local.as_os_str().len() > 70 {
+            let short = std::env::temp_dir().join(format!("ff-st-{}-{port}", std::process::id()));
+            return (short, true);
+        }
+    }
+    let _ = port;
+    (local, false)
+}
+
 /// Returns true if an environment variable name is an inherited model API key (`BrainLaunch.isInheritedAPIKeyEnv`).
 pub fn is_inherited_api_key_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -271,19 +289,19 @@ pub fn discover_brain_python(exe: &Path, cwd: &Path) -> Option<(PathBuf, bool)> 
 pub fn run_self_test(config: &SelfTestConfig) -> SelfTestReport {
     let out = &config.out_dir;
     let _ = std::fs::create_dir_all(out);
-    let isolated_home = out.join("home");
     let isolated_memory = out.join("memory");
-    let _ = std::fs::create_dir_all(&isolated_home);
     let _ = std::fs::create_dir_all(&isolated_memory);
-
-    let exe = std::env::current_exe().unwrap_or_default();
-    let bundle = exe.to_string_lossy().into_owned();
     let port = match &config.brain_source {
         BrainSource::ExistingUrl { url, .. } => freefall_client_core::transport::loopback_addr(url)
             .map(|a| a.port())
             .unwrap_or(0),
         _ => free_loopback_port().unwrap_or(0),
     };
+    let (isolated_home, cleanup_home) = isolated_home_dir(out, port);
+    let _ = std::fs::create_dir_all(&isolated_home);
+
+    let exe = std::env::current_exe().unwrap_or_default();
+    let bundle = exe.to_string_lossy().into_owned();
 
     // 1. Fresh isolated onboarding state (zero real settings, zero Credential Manager reads).
     let mut state = OnboardingState::new_first_run();
@@ -339,6 +357,9 @@ pub fn run_self_test(config: &SelfTestConfig) -> SelfTestReport {
     } else {
         execute_dry_run(config, port, &exe, &isolated_home, &brain_log_path, &mut last_command)
     };
+    if cleanup_home {
+        let _ = std::fs::remove_dir_all(&isolated_home);
+    }
 
     let elapsed_secs = ((started.elapsed().as_secs_f64() * 10.0).round()) / 10.0;
     let (ok, demo, planned_steps, posted_input_events, said) = match run_outcome {
@@ -477,7 +498,7 @@ fn execute_dry_run(
             for (k, v) in isolated_brain_env(std::env::vars(), &token, isolated_home) {
                 cmd.env(k, v);
             }
-            let mut child = ManagedBrain::start(cmd, addr, config.timeout.min(brain::START_WAIT))?;
+            let mut child = ManagedBrain::start(cmd, addr, config.timeout.min(brain::START_WAIT), brain_log_path)?;
             let url = owner::url(addr);
             let connect_res = WsTransport::connect(&url, Duration::from_secs(5))
                 .and_then(|t| run_client_dry_run(t, Some(token), &config.command, config.timeout));
@@ -521,7 +542,7 @@ fn execute_dry_run(
             for (k, v) in isolated_brain_env(std::env::vars(), &token, isolated_home) {
                 cmd.env(k, v);
             }
-            let mut child = ManagedBrain::start(cmd, addr, config.timeout.min(brain::START_WAIT))?;
+            let mut child = ManagedBrain::start(cmd, addr, config.timeout.min(brain::START_WAIT), brain_log_path)?;
             let url = owner::url(addr);
             let connect_res = WsTransport::connect(&url, Duration::from_secs(5))
                 .and_then(|t| run_client_dry_run(t, Some(token), &config.command, config.timeout));
@@ -680,7 +701,7 @@ struct ManagedBrain {
 }
 
 impl ManagedBrain {
-    fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    fn start(mut cmd: Command, addr: SocketAddr, wait: Duration, log_path: &Path) -> Result<Self, String> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -699,14 +720,14 @@ impl ManagedBrain {
         let started = Instant::now();
         loop {
             if let Ok(Some(status)) = managed.child.try_wait() {
-                managed.stop();
+                managed.stop_and_write_log(log_path);
                 return Err(format!("self-test brain exited early ({status})"));
             }
             if brain::listening(addr) {
                 return Ok(managed);
             }
             if started.elapsed() >= wait {
-                managed.stop();
+                managed.stop_and_write_log(log_path);
                 return Err(format!(
                     "self-test brain did not listen on {addr} within {} s",
                     wait.as_secs()

@@ -1916,7 +1916,10 @@ def cmd_serve(args):
         asyncio.run(serve(args.host, args.port, cfg))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
-        if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
+        addr_in_use = (errno.EADDRINUSE,) + (
+            (getattr(errno, "WSAEADDRINUSE"),) if hasattr(errno, "WSAEADDRINUSE") else ()
+        )
+        if exc.errno in addr_in_use:
             check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
             print(
                 f"error: port {args.port} is already in use. Another brain may be running "
