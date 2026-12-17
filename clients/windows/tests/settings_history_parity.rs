@@ -662,3 +662,91 @@ fn settings_and_history_render_crisp_light_and_dark_pngs() {
             .expect("write privacy confirm dialog shot");
     }
 }
+
+#[test]
+fn security_and_privacy_hygiene_for_ollama_host_debug_and_settings_uris() {
+    // 1. Ollama loopback vs remote disclosure host parsing (no substring bypass or loopback false negative).
+    let mut s = SettingsState::default();
+    s.apply(SettingsAction::SetProvider("Local".into()));
+
+    for local_url in [
+        "",
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:11434/v1",
+        "http://[::1]:11434/v1",
+        "https://localhost:11434/v1",
+    ] {
+        s.apply(SettingsAction::SetLocalBaseUrl(local_url.into()));
+        let summary = s.sending_summary();
+        assert!(
+            summary.contains("stay on this computer"),
+            "loopback Ollama URL {local_url:?} must report local, got: {summary}"
+        );
+    }
+
+    // Substring-spoofed remote host containing "127.0.0.1" MUST NOT claim local!
+    s.apply(SettingsAction::SetLocalBaseUrl(
+        "https://127.0.0.1.evil.example/v1".into(),
+    ));
+    let spoofed = s.sending_summary();
+    assert!(
+        !spoofed.contains("stay on this computer") && spoofed.contains("127.0.0.1.evil.example"),
+        "remote spoofed URL must disclose remote host, got: {spoofed}"
+    );
+
+    // Remote LAN Ollama host discloses the remote host.
+    s.apply(SettingsAction::SetLocalBaseUrl("https://gpu-box.lan/v1".into()));
+    let remote = s.sending_summary();
+    assert!(
+        !remote.contains("stay on this computer") && remote.contains("gpu-box.lan"),
+        "remote LAN Ollama must disclose host, got: {remote}"
+    );
+
+    // Credential-bearing URL is rejected as untrusted and never echoed in the summary.
+    s.apply(SettingsAction::SetLocalBaseUrl(
+        "http://alice:supersecret@127.0.0.1:11434/v1".into(),
+    ));
+    let with_creds = s.sending_summary();
+    assert!(
+        !with_creds.contains("stay on this computer") && !with_creds.contains("supersecret"),
+        "credential-bearing URL must neither claim local nor echo credentials, got: {with_creds}"
+    );
+
+    // 2. SettingsAction::EditKeyDraft redacts raw API keys in Debug formatting.
+    let secret = "sk-live-super-secret-do-not-log-12345";
+    let dbg = format!("{:?}", SettingsAction::EditKeyDraft(secret.into()));
+    assert_eq!(dbg, "EditKeyDraft(<redacted>)");
+    assert!(!dbg.contains(secret));
+
+    // 3. OpenWindowsPermission enforces strict `ms-settings:` URI allowlist.
+    assert_eq!(
+        s.apply(SettingsAction::OpenWindowsPermission("ms-settings:privacy-microphone")),
+        vec![SettingsEffect::OpenSystemSettings(
+            "ms-settings:privacy-microphone".into()
+        )]
+    );
+    for bad_uri in [
+        "",
+        "ms-settings:",
+        "ms-settings:privacy-microphone --bad",
+        "ms-settings:privacy\nfoo",
+        "cmd.exe",
+        "file:///Windows/System32/calc.exe",
+        "https://example.com",
+    ] {
+        assert!(
+            s.apply(SettingsAction::OpenWindowsPermission(bad_uri)).is_empty(),
+            "unsafe permission URI {bad_uri:?} must be refused"
+        );
+    }
+
+    // OpenExternalLink rejects cleartext and whitespace/control URLs.
+    assert!(
+        s.apply(SettingsAction::OpenExternalLink("http://example.com"))
+            .is_empty()
+    );
+    assert!(
+        s.apply(SettingsAction::OpenExternalLink("https://example.com/a b"))
+            .is_empty()
+    );
+}

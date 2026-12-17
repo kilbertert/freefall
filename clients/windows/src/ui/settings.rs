@@ -947,37 +947,64 @@ impl KeyCheckVerdict {
     }
 }
 
+/// Parses a valid `http`/`https` base URL without credentials, returning `(scheme_lower, host)`.
+fn parse_base_url_host(base_url: &str) -> Option<(String, String)> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "https" && scheme_lower != "http" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.to_ascii_lowercase().contains("%40")
+    {
+        return None;
+    }
+    let (raw_host, port_opt) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (h, after) = bracketed.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (h, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if p.contains(':') {
+            return None;
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if let Some(p) = port_opt {
+        let port_num: u16 = p.parse().ok()?;
+        if port_num == 0 {
+            return None;
+        }
+    }
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme_lower, host.to_string()))
+}
+
 /// Exact `KeyCheck.brainAllows` rule: `https://` without userinfo, or `http://`
 /// only to loopback (`localhost`, `127.0.0.0/8`, `::1`) unless `allow_cleartext`.
 pub fn brain_allows_base_url(base_url: &str, allow_cleartext: bool) -> bool {
-    let trimmed = base_url.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
+    let Some((scheme_lower, host)) = parse_base_url_host(base_url) else {
         return false;
     };
-    let scheme_lower = scheme.to_ascii_lowercase();
-    if scheme_lower != "https" && scheme_lower != "http" {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.to_ascii_lowercase().contains("%40") {
-        return false;
-    }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((h, _)) = bracketed.split_once(']') else {
-            return false;
-        };
-        h
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    let host = host.trim_end_matches('.');
-    if host.is_empty() {
-        return false;
-    }
     if scheme_lower == "https" {
         return true;
     }
-    allow_cleartext || is_loopback_host(host)
+    allow_cleartext || is_loopback_host(&host)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -985,9 +1012,18 @@ fn is_loopback_host(host: &str) -> bool {
     if h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" {
         return true;
     }
-    let mut parts = h.split('.');
-    let octets: Vec<&str> = parts.by_ref().collect();
+    let octets: Vec<&str> = h.split('.').collect();
     octets.len() == 4 && octets[0] == "127" && octets.iter().all(|o| o.parse::<u8>().is_ok())
+}
+
+fn is_safe_ms_settings_uri(uri: &str) -> bool {
+    let Some(page) = uri.strip_prefix("ms-settings:") else {
+        return false;
+    };
+    !page.is_empty()
+        && page
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Credential entry form state (`KeychainDraft`). Never prints raw key text in `Debug` or UI!
@@ -1706,7 +1742,10 @@ impl Default for SettingsState {
 }
 
 /// Interactive UI actions dispatched by Settings controls.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Uses a custom [`fmt::Debug`] implementation that redacts [`Self::EditKeyDraft`]
+/// so raw API keys can never be leaked through debug formatting or logs.
+#[derive(Clone, PartialEq)]
 pub enum SettingsAction {
     SelectPane(SettingsPane),
     SetScrollOffset(f32),
@@ -1801,6 +1840,100 @@ pub enum SettingsAction {
     InstallUpdate,
 }
 
+impl fmt::Debug for SettingsAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SelectPane(v) => f.debug_tuple("SelectPane").field(v).finish(),
+            Self::SetScrollOffset(v) => f.debug_tuple("SetScrollOffset").field(v).finish(),
+            Self::SetInputMode(v) => f.debug_tuple("SetInputMode").field(v).finish(),
+            Self::SetSpeed(v) => f.debug_tuple("SetSpeed").field(v).finish(),
+            Self::SetShowBuddy(v) => f.debug_tuple("SetShowBuddy").field(v).finish(),
+            Self::SetFollowCursor(v) => f.debug_tuple("SetFollowCursor").field(v).finish(),
+            Self::SetDrawingOn(v) => f.debug_tuple("SetDrawingOn").field(v).finish(),
+            Self::SetDrawingsVisible(v) => f.debug_tuple("SetDrawingsVisible").field(v).finish(),
+            Self::SetCursorSpeed(v) => f.debug_tuple("SetCursorSpeed").field(v).finish(),
+            Self::SetLaunchAtSignIn(v) => f.debug_tuple("SetLaunchAtSignIn").field(v).finish(),
+            Self::SetUpdateDaily(v) => f.debug_tuple("SetUpdateDaily").field(v).finish(),
+            Self::SetAutoStartBrain(v) => f.debug_tuple("SetAutoStartBrain").field(v).finish(),
+            Self::SetBrainUrl(v) => f.debug_tuple("SetBrainUrl").field(v).finish(),
+            Self::RetryBrain => f.write_str("RetryBrain"),
+            Self::RestartBrain => f.write_str("RestartBrain"),
+            Self::OpenBrainLog => f.write_str("OpenBrainLog"),
+            Self::RunOnboardingAgain => f.write_str("RunOnboardingAgain"),
+            Self::SetMicrophone(v) => f.debug_tuple("SetMicrophone").field(v).finish(),
+            Self::ToggleMicTest => f.write_str("ToggleMicTest"),
+            Self::SetMicLevel(v) => f.debug_tuple("SetMicLevel").field(v).finish(),
+            Self::SetVoiceLocal(v) => f.debug_tuple("SetVoiceLocal").field(v).finish(),
+            Self::SetLiveProvider(v) => f.debug_tuple("SetLiveProvider").field(v).finish(),
+            Self::SetSttLanguage(v) => f.debug_tuple("SetSttLanguage").field(v).finish(),
+            Self::SelectSpeechModel(v) => f.debug_tuple("SelectSpeechModel").field(v).finish(),
+            Self::DownloadSpeechModel(v) => f.debug_tuple("DownloadSpeechModel").field(v).finish(),
+            Self::CancelSpeechDownload => f.write_str("CancelSpeechDownload"),
+            Self::RemoveSpeechModel(v) => f.debug_tuple("RemoveSpeechModel").field(v).finish(),
+            Self::SetVoiceOn(v) => f.debug_tuple("SetVoiceOn").field(v).finish(),
+            Self::SetTtsEngine(v) => f.debug_tuple("SetTtsEngine").field(v).finish(),
+            Self::SetTtsMode(v) => f.debug_tuple("SetTtsMode").field(v).finish(),
+            Self::SetVoiceName(v) => f.debug_tuple("SetVoiceName").field(v).finish(),
+            Self::SetVoiceRate(v) => f.debug_tuple("SetVoiceRate").field(v).finish(),
+            Self::PlayTestReply => f.write_str("PlayTestReply"),
+            Self::SetProvider(v) => f.debug_tuple("SetProvider").field(v).finish(),
+            Self::SetModel(v) => f.debug_tuple("SetModel").field(v).finish(),
+            Self::SetDeciderModel(v) => f.debug_tuple("SetDeciderModel").field(v).finish(),
+            Self::SetCustomBaseUrl(v) => f.debug_tuple("SetCustomBaseUrl").field(v).finish(),
+            Self::SetLocalBaseUrl(v) => f.debug_tuple("SetLocalBaseUrl").field(v).finish(),
+            Self::RefreshOllamaModels => f.write_str("RefreshOllamaModels"),
+            Self::SetUseChatGptPlan(v) => f.debug_tuple("SetUseChatGptPlan").field(v).finish(),
+            Self::CheckChatGptPlan => f.write_str("CheckChatGptPlan"),
+            Self::SignInChatGpt => f.write_str("SignInChatGpt"),
+            Self::CancelChatGptSignIn => f.write_str("CancelChatGptSignIn"),
+            Self::SelectKeyAccount(v) => f.debug_tuple("SelectKeyAccount").field(v).finish(),
+            Self::BeginReplaceKey => f.write_str("BeginReplaceKey"),
+            Self::EditKeyDraft(_) => f.write_str("EditKeyDraft(<redacted>)"),
+            Self::SaveKeyDraft { verdict, persisted } => f
+                .debug_struct("SaveKeyDraft")
+                .field("verdict", verdict)
+                .field("persisted", persisted)
+                .finish(),
+            Self::RemoveSavedKey(v) => f.debug_tuple("RemoveSavedKey").field(v).finish(),
+            Self::SetConfirmRisky(v) => f.debug_tuple("SetConfirmRisky").field(v).finish(),
+            Self::SetCountdown(v) => f.debug_tuple("SetCountdown").field(v).finish(),
+            Self::IncrementCountdown => f.write_str("IncrementCountdown"),
+            Self::DecrementCountdown => f.write_str("DecrementCountdown"),
+            Self::SetDriveConsent(v) => f.debug_tuple("SetDriveConsent").field(v).finish(),
+            Self::SetPointerTolerance(v) => f.debug_tuple("SetPointerTolerance").field(v).finish(),
+            Self::StartRecordingShortcut(v) => f.debug_tuple("StartRecordingShortcut").field(v).finish(),
+            Self::CancelRecordingShortcut => f.write_str("CancelRecordingShortcut"),
+            Self::RecordShortcutKey(v) => f.debug_tuple("RecordShortcutKey").field(v).finish(),
+            Self::ClearShortcut(v) => f.debug_tuple("ClearShortcut").field(v).finish(),
+            Self::RestoreDefaultShortcuts => f.write_str("RestoreDefaultShortcuts"),
+            Self::SetCaptureMode(v) => f.debug_tuple("SetCaptureMode").field(v).finish(),
+            Self::SetPrivateApp(v) => f.debug_tuple("SetPrivateApp").field(v).finish(),
+            Self::SetLetModelSeeFreefall(v) => f.debug_tuple("SetLetModelSeeFreefall").field(v).finish(),
+            Self::SetMemoryEnabled(v) => f.debug_tuple("SetMemoryEnabled").field(v).finish(),
+            Self::ClearMemory => f.write_str("ClearMemory"),
+            Self::SetNoteDraftApp(v) => f.debug_tuple("SetNoteDraftApp").field(v).finish(),
+            Self::SetNoteDraftText(v) => f.debug_tuple("SetNoteDraftText").field(v).finish(),
+            Self::EditAppNote { app, index } => f
+                .debug_struct("EditAppNote")
+                .field("app", app)
+                .field("index", index)
+                .finish(),
+            Self::SubmitAppNote => f.write_str("SubmitAppNote"),
+            Self::RequestRemoveAppNotes(v) => f.debug_tuple("RequestRemoveAppNotes").field(v).finish(),
+            Self::ConfirmRemoveAppNotes => f.write_str("ConfirmRemoveAppNotes"),
+            Self::CancelRemoveAppNotes => f.write_str("CancelRemoveAppNotes"),
+            Self::OpenWindowsPermission(v) => f.debug_tuple("OpenWindowsPermission").field(v).finish(),
+            Self::CopyDiagnosticReport { clipboard_ok } => f
+                .debug_struct("CopyDiagnosticReport")
+                .field("clipboard_ok", clipboard_ok)
+                .finish(),
+            Self::OpenExternalLink(v) => f.debug_tuple("OpenExternalLink").field(v).finish(),
+            Self::CheckForUpdates => f.write_str("CheckForUpdates"),
+            Self::InstallUpdate => f.write_str("InstallUpdate"),
+        }
+    }
+}
+
 /// Side effects emitted to the desktop shell / backend when a Settings action runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsEffect {
@@ -1872,10 +2005,17 @@ impl SettingsState {
         let recipient = match p.vendor {
             "fake" => None,
             "ollama" => {
-                if brain_allows_base_url(&self.local_base_url, false) && self.local_base_url.contains("127.0.0.1") {
+                let trimmed = self.local_base_url.trim();
+                if trimmed.is_empty() {
                     None
+                } else if let Some((_, host)) = parse_base_url_host(trimmed) {
+                    if is_loopback_host(&host) {
+                        None
+                    } else {
+                        Some(format!("the Ollama server at {host}"))
+                    }
                 } else {
-                    Some(format!("the Ollama server at {}", self.local_base_url))
+                    Some("the configured Ollama server".into())
                 }
             }
             "chatgpt" => Some("OpenAI".into()),
@@ -2335,7 +2475,9 @@ impl SettingsState {
                 self.app_notes.cancel_remove();
             }
             SettingsAction::OpenWindowsPermission(uri) => {
-                effects.push(SettingsEffect::OpenSystemSettings(uri.into()));
+                if is_safe_ms_settings_uri(uri) {
+                    effects.push(SettingsEffect::OpenSystemSettings(uri.into()));
+                }
             }
             SettingsAction::CopyDiagnosticReport { clipboard_ok } => {
                 self.report_note = Some(if clipboard_ok {
@@ -2346,7 +2488,7 @@ impl SettingsState {
                 effects.push(SettingsEffect::CopyDiagnosticReport);
             }
             SettingsAction::OpenExternalLink(url) => {
-                if url.starts_with("https://") {
+                if url.starts_with("https://") && !url.chars().any(|c| c.is_whitespace() || c.is_control()) {
                     effects.push(SettingsEffect::OpenUrl(url.into()));
                 }
             }
