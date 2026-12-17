@@ -139,6 +139,25 @@ impl Canvas {
         }
     }
 
+    /// Wrap an already-rendered straight-RGBA8 frame (`width * height * 4`
+    /// bytes, rasterized at `scale`) so a window host can present it. Returns
+    /// `None` when the buffer length does not match the dimensions.
+    pub fn from_rgba(width: u32, height: u32, scale: f32, pixels: Vec<u8>) -> Option<Self> {
+        if width == 0 || height == 0 || pixels.len() != (width as usize) * (height as usize) * 4 {
+            return None;
+        }
+        let scale = scale.clamp(0.5, 4.0);
+        Some(Self {
+            logical_width: width as f32 / scale,
+            logical_height: height as f32 / scale,
+            scale,
+            width,
+            height,
+            pixels,
+            clips: Vec::new(),
+        })
+    }
+
     pub const fn logical_width(&self) -> f32 {
         self.logical_width
     }
