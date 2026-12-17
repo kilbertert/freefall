@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame};
+use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame, FrameHold};
 use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::safety::{Decision, InputArbiter};
@@ -169,6 +169,12 @@ impl Capture for RecordingCapture {
         assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8], "a JPEG");
         self.frames.borrow_mut().push((f.owner, f.width, f.height));
         Ok(f)
+    }
+    fn hold(&mut self, display: u32, plan: &CapturePlan) -> Option<FrameHold> {
+        self.inner.hold(display, plan)
+    }
+    fn password_rects(&self) -> Vec<[f64; 4]> {
+        self.inner.password_rects()
     }
 }
 
@@ -641,4 +647,83 @@ fn open_target_plans_and_clipboard_png_round_trip() {
     }
     // A corrupt or oversized picture is refused before the clipboard is touched.
     assert!(win::open::write_clipboard_png(b"not a png").is_err());
+}
+
+#[test]
+fn secure_field_mask_blacks_out_the_fixture_password() {
+    if !enabled() {
+        return;
+    }
+    use freefall_windows::frame::Bgra;
+    use freefall_windows::secure_mask::{FocusProbe, HoldReason, MaskScope, MaskVerdict, PageCheck, SecureFieldMask};
+
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+
+    // Real WinCapture scans UIA for the fixture's password field before
+    // downscaling/encoding and exposes its global rect for draw_secure_field.
+    let mut b = win::backends(Some(target), true).unwrap();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let wins = b.capture.windows();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let plan = privacy::plan_capture(&scope, bounds, &wins).unwrap();
+    assert!(
+        b.capture.hold(1, &plan).is_none(),
+        "fixture starts focused on Name, not Password"
+    );
+    let frame = b.capture.grab(1, &plan).unwrap();
+    assert_eq!(&frame.jpeg[..2], &[0xFF, 0xD8]);
+    let pw_rects = b.capture.password_rects();
+    assert!(
+        !pw_rects.is_empty(),
+        "WinCapture must detect the fixture's UIA password field"
+    );
+
+    // Prove Layer-2 pixel blackout paints the detected rect solid black on BGRA.
+    let r = pw_rects[0];
+    assert!(r[2] > 0.0 && r[3] > 0.0, "non-empty password rect: {r:?}");
+    let region = [r[0] - 10.0, r[1] - 10.0, r[2] + 20.0, r[3] + 20.0];
+    let w = region[2].ceil() as u32;
+    let h = region[3].ceil() as u32;
+    let mut img = Bgra {
+        width: w,
+        height: h,
+        data: vec![0xFF; (w as usize) * (h as usize) * 4],
+    };
+    let painted = SecureFieldMask::mask_bgra(&mut img, region, &pw_rects);
+    assert_eq!(painted, 1);
+    let cx = ((r[0] - region[0] + r[2] * 0.5) as u32).min(w - 1) as usize;
+    let cy = ((r[1] - region[1] + r[3] * 0.5) as u32).min(h - 1) as usize;
+    let px = &img.data[(cy * (w as usize) + cx) * 4..][..4];
+    assert_eq!(px, &[0, 0, 0, 0xFF], "password field pixel must be solid black");
+
+    // Prove Layer-1 fail-closed hold when the password field is focused.
+    let mut mask = SecureFieldMask::new();
+    let verdict = mask.evaluate(
+        MaskScope::App { pid: target.pid },
+        1.0,
+        FocusProbe::Password { rect: Some(r) },
+        &mut |_| Default::default(),
+        &mut |_| PageCheck::Clean,
+    );
+    assert!(matches!(
+        verdict,
+        MaskVerdict::Hold {
+            reason: HoldReason::PasswordField,
+            ..
+        }
+    ));
 }

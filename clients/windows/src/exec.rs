@@ -347,9 +347,6 @@ pub fn classify_focus(
     let info = match focused {
         Err(FocusError::Denied) => return FocusProbe::AccessDenied,
         Err(FocusError::Timeout) => return FocusProbe::Timeout,
-        // Empty desktop with no foreground window: UIA GetFocusedElement returns
-        // E_FAIL / UIA_E_ELEMENTNOTAVAILABLE rather than a focused password field.
-        Err(FocusError::Other) if foreground_pid.is_none() => return FocusProbe::None,
         Err(FocusError::Other) => return FocusProbe::Unknown,
         Ok(None) => return FocusProbe::None,
         Ok(Some(info)) => info,
