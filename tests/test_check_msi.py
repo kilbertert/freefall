@@ -46,13 +46,14 @@ def good() -> dict:
         "Component": [
             c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))
         ]
-        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY)],
+        + [c("cBinBrain", BIN), c("cExe", BIN), c("cApp", BIN), c("cPy", PY)],
         "File": [
             f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
             f("fBrain", "cBrain", "efgh.cmd|freefall-brain.cmd"),
             f("fLic", "cLic", "LICENSE.txt"),
             f("fBinBrain", "cBinBrain", "ijkl.cmd|freefall-brain.cmd"),
             f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
+            f("fApp", "cApp", "qrst.exe|Freefall.exe"),
             f("fPy", "cPy", "python.exe"),
         ],
         "Shortcut": [
@@ -60,8 +61,14 @@ def good() -> dict:
                 "Shortcut": "FreefallStart",
                 "Directory_": "ProgramMenuFolder",
                 "Name": "Freefall",
+                "Target": "[INSTALLFOLDER]bin\\Freefall.exe",
+            },
+            {
+                "Shortcut": "FreefallTerminalStart",
+                "Directory_": "ProgramMenuFolder",
+                "Name": "FREEFA~1|Freefall (Terminal)",
                 "Target": "[INSTALLFOLDER]freefall.cmd",
-            }
+            },
         ],
         "Environment": [{"Environment": "FreefallPath", "Name": "=-*PATH", "Value": "[~];[INSTALLFOLDER]bin"}],
         "Dialog": [{"Dialog": n} for n in ("WelcomeEulaDlg", "ProgressDlg", "ExitDialog", "FatalError")],
@@ -79,9 +86,9 @@ def good() -> dict:
 
 
 def v020() -> dict:
-    """What the published v0.2.0 MSI holds: no launchers, Shortcut, Dialog or CustomAction table."""
+    """What the published v0.2.0 MSI holds: no GUI app, launchers, Shortcut, Dialog or CustomAction table."""
     t = good()
-    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain")]
+    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain", "fApp")]
     for name in ("Shortcut", "Dialog", "CustomAction"):
         del t[name]
     t["InstallUISequence"] = [{"Action": "CostFinalize"}, {"Action": "ExecuteAction"}]
@@ -92,6 +99,7 @@ def test_a_complete_package_passes():
     assert check_msi.problems(good()) == []
     paths = check_msi.install_paths(good())
     assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "freefall.cmd"
+    assert paths["fApp"] == "bin\\Freefall.exe" and paths["fExe"] == "bin\\freefall-windows.exe"
 
 
 def test_the_v020_package_fails_on_every_missing_piece():
@@ -99,6 +107,7 @@ def test_the_v020_package_fails_on_every_missing_piece():
     for needle in (
         "no freefall.cmd",
         "no bin\\freefall-brain.cmd",
+        "no bin\\Freefall.exe",
         "no Shortcut table",
         "ExitDialog",
         "WelcomeEulaDlg",
@@ -114,10 +123,17 @@ def test_the_v020_package_fails_on_every_missing_piece():
         (lambda t: t["File"].pop(0), "no freefall.cmd"),
         # The brain launcher in the top folder only: not found by name on PATH.
         (lambda t: t["File"].pop(3), "no bin\\freefall-brain.cmd"),
-        (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
+        (lambda t: t["File"].pop(4), "no bin\\freefall-windows.exe"),
+        (lambda t: t["File"].pop(5), "no bin\\Freefall.exe"),
+        (lambda t: t["File"].pop(6), "brain\\python\\python.exe"),
         (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
-        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry"),
-        (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
+        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry Freefall"),
+        (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry Freefall"),
+        (
+            lambda t: t["Shortcut"][1].update(Target="[INSTALLFOLDER]freefall-brain.cmd"),
+            "no Start menu entry Freefall (Terminal)",
+        ),
+        (lambda t: t["Shortcut"].pop(1), "no Start menu entry Freefall (Terminal)"),
         (lambda t: t["Environment"][0].update(Value="[INSTALLFOLDER]"), "PATH"),
         (lambda t: t["InstallUISequence"].pop(), "ExitDialog"),
         (lambda t: t["CustomAction"].clear(), "WIXUI_EXITDIALOGOPTIONALTEXT"),
@@ -133,7 +149,8 @@ def test_each_missing_piece_fails(change, needle):
 
 def test_a_shortcut_to_the_file_key_and_a_dot_folder_pass():
     t = good()
-    t["Shortcut"][0]["Target"] = "[#fLaunch]"
+    t["Shortcut"][0]["Target"] = "[#fApp]"
+    t["Shortcut"][1]["Target"] = "[#fLaunch]"
     # "." adds no folder; "target:source" keeps the target.
     t["Directory"].append({"Directory": "dSame", "Directory_Parent": "INSTALLFOLDER", "DefaultDir": ".:src"})
     t["Component"][0]["Directory_"] = "dSame"
@@ -321,7 +338,14 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     script = (ROOT / "clients/windows/packaging/build-msi.ps1").read_text(encoding="utf-8")
     flags = re.search(r'\$env:RUSTFLAGS = "([^"]*)"', script).group(1)
     assert "-C target-feature=+crt-static" in flags
-    copied = script.index('-Destination (Join-Path $Stage "bin")')
-    check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows.exe")')
-    assert copied < check < script.index("4/4 MSI")
-    assert 'throw "the client needs a Visual C++ runtime DLL' in script[check:]
+    copied_cli = script.index(
+        'Copy-Item -LiteralPath (Join-Path $Root "clients\\target\\release\\freefall-windows.exe")'
+    )
+    copied_app = script.index('Copy-Item -LiteralPath (Join-Path $Root "clients\\target\\release\\Freefall.exe")')
+    check_cli = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows.exe")')
+    check_app = script.index('check_msi.py") imports (Join-Path $Stage "bin\\Freefall.exe")')
+    msi_step = script.index("4/4 MSI")
+    assert copied_cli < check_cli < msi_step
+    assert copied_app < check_app < msi_step
+    assert 'throw "the client needs a Visual C++ runtime DLL' in script[check_cli:]
+    assert 'throw "Freefall.exe needs a Visual C++ runtime DLL' in script[check_app:]

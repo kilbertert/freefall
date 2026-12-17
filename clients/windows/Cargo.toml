@@ -11,6 +11,13 @@ publish.workspace = true
 name = "freefall-windows"
 path = "src/main.rs"
 
+# Native Windows desktop app (tray, 60 Hz overlay, onboarding, popover,
+# settings, history). Compiled with windows_subsystem = "windows" on Windows
+# so Start Menu launches never flash a console window.
+[[bin]]
+name = "Freefall"
+path = "src/bin/app.rs"
+
 # Win32 test target for the end-to-end test on windows-latest: a window with
 # a text field, a password field and a button. On other OSes it only says so.
 [[bin]]
@@ -40,6 +47,7 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
