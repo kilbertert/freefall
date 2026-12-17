@@ -25,11 +25,13 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
+from . import _win32
 from .providers import chatgpt
 
 TIMEOUT = 5.0  # seconds per status command
@@ -116,10 +118,11 @@ def find(cli: AgentCLI, env: dict[str, str] | None = None, home: Path | None = N
         return chatgpt.find_codex(None, env=env, home=home)
     seen: set[str] = set()
     for folder in [*chatgpt._candidate_dirs(home or Path.home()), *chatgpt._path_dirs(env)]:
-        if folder in seen or not chatgpt._safe_owner(Path(folder)):
+        key = os.path.normcase(folder) if sys.platform == "win32" else folder
+        if key in seen or not chatgpt._safe_owner(Path(folder)):
             continue
-        seen.add(folder)
-        found = chatgpt.trusted_executable(os.path.join(folder, cli.binary))
+        seen.add(key)
+        found = chatgpt._find_in_folder(folder, cli.binary, env)
         if found:
             return found
     return None
@@ -129,14 +132,20 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
     """(exit code, output) or None when it could not start or ran past `timeout`.
     The CLI runs in its own process group, so a child it left behind is stopped too."""
     try:
+        spawn = chatgpt._spawn_argv(argv, env)
+        kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
         p = subprocess.Popen(
-            argv,
+            spawn,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=env,
             cwd=cwd,
-            start_new_session=True,
+            **kwargs,
         )
     except OSError:
         return None
@@ -144,8 +153,9 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
-            # Windows has neither killpg nor SIGKILL: stop the CLI itself.
-            if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+            if sys.platform == "win32":
+                _win32.terminate_process_tree(p.pid)
+            elif hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
                 os.killpg(p.pid, signal.SIGKILL)
             else:
                 p.kill()
@@ -154,7 +164,11 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
         try:
             p.communicate(timeout=1)
         except subprocess.TimeoutExpired:
-            pass
+            p.kill()
+            try:
+                p.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
         return None
     return p.returncode, out[:LIMIT].decode("utf-8", "replace")
 

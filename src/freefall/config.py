@@ -536,6 +536,22 @@ def _app_provider(cfg: Config, app: str, user_named: bool) -> None:
     cfg.provider = app
 
 
+def _expand_user_path(path: str | Path) -> Path:
+    """Expand a leading ``~`` cleanly across POSIX and Windows.
+
+    On Windows, prefer ``USERPROFILE`` (matching ``Path.expanduser``) and fall
+    back to ``HOME`` when ``USERPROFILE`` is unset (e.g. MSYS/Git Bash or tests).
+    """
+    if sys.platform == "win32":
+        raw = str(path)
+        if raw == "~" or raw.startswith(("~/", "~\\")):
+            home = os.environ.get("USERPROFILE") or os.environ.get("HOME")
+            if home:
+                rest = raw[2:] if len(raw) > 2 else ""
+                return Path(home) / rest if rest else Path(home)
+    return Path(path).expanduser()
+
+
 def load_config(
     path: str | Path | None = None,
     overrides: dict[str, Any] | None = None,
@@ -546,7 +562,7 @@ def load_config(
     --app-provider`): see `_app_provider`."""
     cfg = Config()
     named: set[str] = set()
-    paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
+    paths = [_expand_user_path(path)] if path is not None else CONFIG_PATHS
     for p in paths:
         if not p.is_file():
             if path is None:

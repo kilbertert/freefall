@@ -16,7 +16,7 @@ from contextlib import aclosing
 from pathlib import Path
 from typing import TextIO
 
-from . import __version__, app_status
+from . import _win32, __version__, app_status
 from .config import Config, ConfigError, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
@@ -399,6 +399,7 @@ APP_PROVIDERS = {
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
     "local": "ollama",
+    "chatgpt plan": "chatgpt",
     "demo": "fake",
 }
 # Set by Freefall.app on the brain it starts: the key env var names it supplied
@@ -419,24 +420,69 @@ def _run_quiet(argv: list[str]):
         return None
 
 
-def app_selection(run=_run_quiet) -> tuple[str | None, bool | None]:
-    """(provider picked in Freefall.app, is its key saved in the Keychain).
+def app_settings_path(home: Path | None = None) -> Path:
+    """Windows Freefall desktop app settings JSON path."""
+    if home is not None:
+        return home / "AppData/Local/Freefall/settings.json"
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "Freefall" / "settings.json"
+    return Path.home() / "AppData/Local/Freefall/settings.json"
 
-    Reads the app's settings and asks the Keychain whether an item exists
-    (`security find-generic-password` without -g/-w: attributes only, the key
-    is never read or printed, and there is no prompt)."""
-    r = run(["/usr/bin/defaults", "read", APP_ID, "provider"])
+
+def _app_selection_windows(
+    settings_path: Path | None = None,
+    credential_check=None,
+) -> tuple[str | None, bool | None]:
+    path = settings_path or app_settings_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    raw = data.get("provider") if isinstance(data, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None
+    name = raw.strip()
+    account = KEY_ENV_FOR.get(APP_PROVIDERS.get(name.lower(), ""))
+    if account is None:
+        return name, None
+    check = _win32.credential_exists if credential_check is None else credential_check
+    return name, check(f"{app_keychain_service()}:{account}")
+
+
+def app_selection(
+    run=None,
+    *,
+    settings_path: Path | None = None,
+    credential_check=None,
+) -> tuple[str | None, bool | None]:
+    """(provider picked in the desktop app, is its key saved in the OS credential store).
+
+    On macOS: reads app defaults and asks the Keychain whether an item exists
+    (`security find-generic-password` without -g/-w: attributes only, never read).
+    On Windows: reads `%LOCALAPPDATA%\\Freefall\\settings.json` and checks Windows
+    Credential Manager (`CredReadW` existence only, never reads or prints the secret)."""
+    if run is None and sys.platform == "win32":
+        return _app_selection_windows(settings_path=settings_path, credential_check=credential_check)
+    runner = _run_quiet if run is None else run
+    r = runner(["/usr/bin/defaults", "read", APP_ID, "provider"])
     if r is None or r.returncode != 0 or not r.stdout.strip():
         return None, None
     name = r.stdout.strip()
     account = KEY_ENV_FOR.get(APP_PROVIDERS.get(name.lower(), ""))
     if account is None:
         return name, None
-    k = run(["/usr/bin/security", "find-generic-password", "-s", app_keychain_service(), "-a", account])
+    k = runner(["/usr/bin/security", "find-generic-password", "-s", app_keychain_service(), "-a", account])
     return name, (None if k is None else k.returncode == 0)
 
 
-def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bool | None) -> list[str]:
+def selected_key_report(
+    cfg: Config,
+    app_provider: str | None,
+    app_key_saved: bool | None,
+    *,
+    windows: bool = False,
+) -> list[str]:
     """Plain words: the selected model, and whether its key is available. Never a key value."""
     lines = []
     key_vendor = _key_vendor(cfg.provider)
@@ -452,21 +498,23 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
             "request to a brain started here fails."
         )
     if app_provider:
+        app_label = "Freefall" if windows else "Freefall.app"
+        store_label = "Windows Credential Manager" if windows else "the Keychain"
         account = KEY_ENV_FOR.get(APP_PROVIDERS.get(app_provider.lower(), ""))
         if account is None:
-            lines.append(f"Freefall.app uses {app_provider}, which needs no key.")
+            lines.append(f"{app_label} uses {app_provider}, which needs no key.")
         elif app_key_saved:
             lines.append(
-                f"Freefall.app uses {app_provider}. Its key {account} is saved in the Keychain and goes "
+                f"{app_label} uses {app_provider}. Its key {account} is saved in {store_label} and goes "
                 "only to the brain the app starts. A brain you start here reads this terminal instead."
             )
         elif app_key_saved is False:
             lines.append(
-                f"FAIL: Freefall.app uses {app_provider}, but no {account} is saved in the app yet, so every "
+                f"FAIL: {app_label} uses {app_provider}, but no {account} is saved in the app yet, so every "
                 "request in the app fails. Paste it in Freefall > Settings > Models."
             )
         else:
-            lines.append(f"Freefall.app uses {app_provider}; could not check the Keychain for {account}.")
+            lines.append(f"{app_label} uses {app_provider}; could not check {store_label} for {account}.")
     return lines
 
 
@@ -526,13 +574,16 @@ CLI_TRY = 'freefall run --text "open the Downloads folder"'
 
 
 def all_good_line(has_app: bool, terminal_ready: bool) -> str:
-    """What to try when nothing needs fixing. With Freefall.app installed the
+    """What to try when nothing needs fixing. With the desktop app installed the
     terminal's grants are notes, not fixes, so `freefall run` is suggested only
     when this terminal has them: otherwise it fails here and sends people
     back to granting the terminal."""
     if not has_app:
         return f"All good. Try a safe dry run: {CLI_TRY}"
-    line = "All good. Try a request in Freefall.app: hold the talk shortcut, or click its menu bar icon and type."
+    if sys.platform == "win32":
+        line = "All good. Try a request in Freefall: hold the talk shortcut, or click its system tray icon and type."
+    else:
+        line = "All good. Try a request in Freefall.app: hold the talk shortcut, or click its menu bar icon and type."
     if terminal_ready:
         line += f" From this terminal: {CLI_TRY}"
     return line
@@ -544,10 +595,16 @@ def terminal_permission_fixes(perms: list[tuple[str, str, str]], host_app: str) 
     for name, status, _why in perms:
         if name == "Microphone":
             if status == "DENIED":
-                fixes.append(
-                    f"Microphone is blocked for {host_app}. Only needed for --voice. Turn it on in "
-                    "System Settings > Privacy & Security > Microphone, then restart the app."
-                )
+                if sys.platform == "win32":
+                    fixes.append(
+                        f"Microphone is blocked for {host_app}. Only needed for --voice. Turn it on in "
+                        "Settings > Privacy & security > Microphone, then restart the app."
+                    )
+                else:
+                    fixes.append(
+                        f"Microphone is blocked for {host_app}. Only needed for --voice. Turn it on in "
+                        "System Settings > Privacy & Security > Microphone, then restart the app."
+                    )
             continue
         if status == "ok" or name not in PERM_PANES:
             continue
@@ -593,7 +650,8 @@ def _model_fixes(
         fix = f"The configured model {cfg.provider} needs {env}, which is not set. Set {env} in your environment{hint}."
         app_name = app[0]
         if app_name and APP_PROVIDERS.get(app_name.lower()) != key_vendor:
-            fix += f" This is only for a brain you start in this terminal: Freefall.app uses {app_name}."
+            app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
+            fix += f" This is only for a brain you start in this terminal: {app_label} uses {app_name}."
         fixes.append(fix)
     elif vendor in LOCAL_SERVERS and vendor not in local_up:
         name, start = LOCAL_SERVERS[vendor]
@@ -613,10 +671,12 @@ def _model_fixes(
     app_name, app_key_saved = app
     app_account = KEY_ENV_FOR.get(APP_PROVIDERS.get((app_name or "").lower(), ""))
     if app_name and app_account and app_key_saved is False:
+        app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
+        where = "this computer" if sys.platform == "win32" else "this Mac"
         fixes.append(
-            f"Freefall.app uses {app_name}, which needs {app_account}, but none is saved in the app, so "
+            f"{app_label} uses {app_name}, which needs {app_account}, but none is saved in the app, so "
             f"every request in the app fails. Paste the key in Freefall > Settings > Models, or pick "
-            "Local there to use Ollama on this Mac with no key."
+            f"Local there to use Ollama on {where} with no key."
         )
 
 
@@ -768,7 +828,7 @@ def cmd_doctor(args) -> int:
     perms = _perm_checks()
     for name, status, why in perms:
         print_report(why, first=f"  {name:<17} {status:<14} ", rest=" " * 32)
-    app_lines, app_fixes, has_app = ([], [], False) if sys.platform != "darwin" else app_status.check()
+    app_lines, app_fixes, has_app = app_status.check() if sys.platform in ("darwin", "win32") else ([], [], False)
     if app_lines:
         print()
         for line in app_lines:
@@ -820,12 +880,12 @@ def cmd_doctor(args) -> int:
             print_report(line.strip(), rest="  ")
     print()
     print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
-    selection = (None, None) if sys.platform == "win32" else app_selection()
-    for line in selected_key_report(cfg, *selection):
+    selection = app_selection()
+    for line in selected_key_report(cfg, *selection, windows=(sys.platform == "win32")):
         print_report(line, rest="  ")
     brain_up = _port_open("127.0.0.1", 8765)
     if sys.platform == "win32":
-        how = "start with freefall serve"
+        how = "Freefall starts one by itself; by hand: freefall serve" if has_app else "start with freefall serve"
     else:
         how = "Freefall.app starts one by itself; by hand: freefall serve"
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
@@ -844,7 +904,10 @@ def cmd_doctor(args) -> int:
     print_report(f"Voice (speech-to-text): {voice_line}", rest="  ")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print_report(f"ChatGPT plan: {plan_line}", rest="  ")
-    print_report("Agent CLIs signed in on this Mac (their own status command only):")
+    where_pc = (
+        "this Mac" if sys.platform == "darwin" else "this Windows PC" if sys.platform == "win32" else "this computer"
+    )
+    print_report(f"Agent CLIs signed in on {where_pc} (their own status command only):")
     for line in agent_accounts_check():
         print_report(line, first="  ", rest="    ")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
@@ -853,9 +916,10 @@ def cmd_doctor(args) -> int:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
     if has_app:
-        # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
+        # Not fixes: turning these on helps only `freefall run` in this terminal, never the desktop app.
+        app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
         for fix in terminal_permission_fixes(perms, _host_app()):
-            print(f"\nNote (only for freefall run in this terminal, Freefall.app does not need it): {fix}")
+            print(f"\nNote (only for freefall run in this terminal, {app_label} does not need it): {fix}")
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
     if point_fix:
