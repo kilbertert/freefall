@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -24,7 +24,8 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_
 use windows::core::{PCSTR, PCWSTR, PWSTR, s, w};
 
 use crate::audio::tts::{
-    OpenAiTtsRequest, OpenAiTtsTransport, SpeechEngine, SystemVoiceInfo, TtsFetchError, normalize_utterance, sapi_rate,
+    CancelToken, OpenAiTtsRequest, OpenAiTtsTransport, SpeechEngine, SystemVoiceInfo, TtsFetchError,
+    normalize_utterance, sapi_rate,
 };
 
 struct StaComGuard(bool);
@@ -346,6 +347,8 @@ const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
 const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
 
 type FnWinHttpOpen = unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> HInternet;
 type FnWinHttpConnect = unsafe extern "system" fn(HInternet, *const u16, u16, u32) -> HInternet;
@@ -359,6 +362,7 @@ type FnWinHttpOpenRequest = unsafe extern "system" fn(
     u32,
 ) -> HInternet;
 type FnWinHttpSetTimeouts = unsafe extern "system" fn(HInternet, i32, i32, i32, i32) -> i32;
+type FnWinHttpSetOption = unsafe extern "system" fn(HInternet, u32, *const c_void, u32) -> i32;
 type FnWinHttpAddRequestHeaders = unsafe extern "system" fn(HInternet, *const u16, u32, u32) -> i32;
 type FnWinHttpSendRequest =
     unsafe extern "system" fn(HInternet, *const u16, u32, *const c_void, u32, u32, usize) -> i32;
@@ -374,6 +378,7 @@ struct WinHttpApi {
     connect: FnWinHttpConnect,
     open_request: FnWinHttpOpenRequest,
     set_timeouts: FnWinHttpSetTimeouts,
+    set_option: FnWinHttpSetOption,
     add_headers: FnWinHttpAddRequestHeaders,
     send_request: FnWinHttpSendRequest,
     receive_response: FnWinHttpReceiveResponse,
@@ -382,8 +387,14 @@ struct WinHttpApi {
     close_handle: FnWinHttpCloseHandle,
 }
 
+// SAFETY: `HMODULE` and function pointers resolved from System32 `winhttp.dll`
+// are immutable process-wide symbols safe to share across threads while `Arc<WinHttpApi>` lives.
+unsafe impl Send for WinHttpApi {}
+// SAFETY: all resolved WinHTTP entry points are thread-safe Win32 exports.
+unsafe impl Sync for WinHttpApi {}
+
 impl WinHttpApi {
-    fn load() -> Result<Self, TtsFetchError> {
+    fn load() -> Result<Arc<Self>, TtsFetchError> {
         // SAFETY: restricts DLL search strictly to System32 to prevent DLL hijacking.
         let module = unsafe { LoadLibraryExW(w!("winhttp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
             .map_err(|_| TtsFetchError::Network("winhttp.dll unavailable".into()))?;
@@ -406,6 +417,9 @@ impl WinHttpApi {
                     set_timeouts: std::mem::transmute::<*const c_void, FnWinHttpSetTimeouts>(resolve(s!(
                         "WinHttpSetTimeouts"
                     ))?),
+                    set_option: std::mem::transmute::<*const c_void, FnWinHttpSetOption>(resolve(s!(
+                        "WinHttpSetOption"
+                    ))?),
                     add_headers: std::mem::transmute::<*const c_void, FnWinHttpAddRequestHeaders>(resolve(s!(
                         "WinHttpAddRequestHeaders"
                     ))?),
@@ -425,13 +439,16 @@ impl WinHttpApi {
                 })
             }
         })();
-        if loaded.is_err() {
-            // SAFETY: release module on partial lookup failure.
-            unsafe {
-                let _ = FreeLibrary(module);
+        match loaded {
+            Ok(api) => Ok(Arc::new(api)),
+            Err(err) => {
+                // SAFETY: release module on partial lookup failure.
+                unsafe {
+                    let _ = FreeLibrary(module);
+                }
+                Err(err)
             }
         }
-        loaded
     }
 }
 
@@ -444,12 +461,12 @@ impl Drop for WinHttpApi {
     }
 }
 
-struct InternetHandle<'a> {
-    api: &'a WinHttpApi,
+struct InternetHandle {
+    api: Arc<WinHttpApi>,
     raw: HInternet,
 }
 
-impl Drop for InternetHandle<'_> {
+impl Drop for InternetHandle {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             // SAFETY: valid HINTERNET handle owned by this guard.
@@ -457,6 +474,52 @@ impl Drop for InternetHandle<'_> {
                 (self.api.close_handle)(self.raw);
             }
         }
+    }
+}
+
+/// Shared HINTERNET wrapper guaranteeing `WinHttpCloseHandle` is called
+/// **exactly once**, whether aborted cross-thread by [`CancelToken`] or closed
+/// on normal exit / `Drop`.
+struct AbortableRequestHandle {
+    api: Arc<WinHttpApi>,
+    raw: Mutex<Option<usize>>,
+}
+
+impl AbortableRequestHandle {
+    fn new(api: Arc<WinHttpApi>, raw: HInternet) -> Arc<Self> {
+        Arc::new(Self {
+            api,
+            raw: Mutex::new(Some(raw as usize)),
+        })
+    }
+
+    fn close(&self) {
+        let handle = self.raw.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(addr) = handle
+            && addr != 0
+        {
+            // SAFETY: `addr` was a live HINTERNET taken exclusively under the mutex;
+            // `Arc<WinHttpApi>` keeps `winhttp.dll` loaded for this call.
+            unsafe {
+                (self.api.close_handle)(addr as HInternet);
+            }
+        }
+    }
+}
+
+impl Drop for AbortableRequestHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Ensures [`AbortableRequestHandle::close`] runs when `stream()` exits even if
+/// an `Arc` clone is still registered on `CancelToken`.
+struct RequestScopeGuard(Arc<AbortableRequestHandle>);
+
+impl Drop for RequestScopeGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -468,10 +531,10 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
     fn stream(
         &self,
         request: &OpenAiTtsRequest,
-        cancel: &Arc<AtomicBool>,
+        cancel: &Arc<CancelToken>,
         on_bytes: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), TtsFetchError> {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.is_cancelled() {
             return Err(TtsFetchError::Cancelled);
         }
         let api = WinHttpApi::load()?;
@@ -502,7 +565,7 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
             return Err(TtsFetchError::Network("WinHttpOpen failed".into()));
         }
         let session = InternetHandle {
-            api: &api,
+            api: Arc::clone(&api),
             raw: session_raw,
         };
 
@@ -517,7 +580,7 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
             return Err(TtsFetchError::Network("WinHttpConnect failed".into()));
         }
         let conn = InternetHandle {
-            api: &api,
+            api: Arc::clone(&api),
             raw: conn_raw,
         };
 
@@ -538,10 +601,34 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
         if req_raw.is_null() {
             return Err(TtsFetchError::Network("WinHttpOpenRequest failed".into()));
         }
-        let req_handle = InternetHandle {
-            api: &api,
-            raw: req_raw,
+        let abort_handle = AbortableRequestHandle::new(Arc::clone(&api), req_raw);
+        let _req_guard = RequestScopeGuard(Arc::clone(&abort_handle));
+        let abort_for_cancel = Arc::clone(&abort_handle);
+        cancel.on_cancel(move || abort_for_cancel.close());
+
+        if cancel.is_cancelled() {
+            return Err(TtsFetchError::Cancelled);
+        }
+
+        // Disable automatic redirects so `Authorization: Bearer <OPENAI_API_KEY>`
+        // can never be forwarded on a 3xx redirect.
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        // SAFETY: sets DWORD redirect policy on the live request handle.
+        let policy_ok = unsafe {
+            (api.set_option)(
+                req_raw,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&redirect_policy as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
         };
+        if policy_ok == 0 {
+            return if cancel.is_cancelled() {
+                Err(TtsFetchError::Cancelled)
+            } else {
+                Err(TtsFetchError::Network("WinHttpSetOption redirect policy failed".into()))
+            };
+        }
 
         let headers = wide_null(&format!(
             "Authorization: {}\r\nContent-Type: application/json\r\n",
@@ -550,26 +637,30 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
         // SAFETY: adds Authorization and Content-Type headers.
         let ok = unsafe {
             (api.add_headers)(
-                req_handle.raw,
+                req_raw,
                 headers.as_ptr(),
                 u32::MAX,
                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
             )
         };
         if ok == 0 {
-            return Err(TtsFetchError::Network("WinHttpAddRequestHeaders failed".into()));
+            return if cancel.is_cancelled() {
+                Err(TtsFetchError::Cancelled)
+            } else {
+                Err(TtsFetchError::Network("WinHttpAddRequestHeaders failed".into()))
+            };
         }
 
-        if cancel.load(Ordering::Acquire) {
+        if cancel.is_cancelled() {
             return Err(TtsFetchError::Cancelled);
         }
 
         let body = request.body_json.as_bytes();
         let body_len = u32::try_from(body.len()).map_err(|_| TtsFetchError::Network("request too large".into()))?;
-        // SAFETY: sends JSON body over HTTPS.
+        // SAFETY: sends JSON body over HTTPS; closing `req_raw` via `cancel` aborts immediately.
         let sent = unsafe {
             (api.send_request)(
-                req_handle.raw,
+                req_raw,
                 std::ptr::null(),
                 0,
                 body.as_ptr().cast::<c_void>(),
@@ -579,16 +670,16 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
             )
         };
         if sent == 0 {
-            return if cancel.load(Ordering::Acquire) {
+            return if cancel.is_cancelled() {
                 Err(TtsFetchError::Cancelled)
             } else {
                 Err(TtsFetchError::Network("request send failed".into()))
             };
         }
 
-        // SAFETY: waits for HTTP response headers.
-        if unsafe { (api.receive_response)(req_handle.raw, std::ptr::null_mut()) } == 0 {
-            return if cancel.load(Ordering::Acquire) {
+        // SAFETY: waits for HTTP response headers; aborts immediately if `cancel` closes `req_raw`.
+        if unsafe { (api.receive_response)(req_raw, std::ptr::null_mut()) } == 0 {
+            return if cancel.is_cancelled() {
                 Err(TtsFetchError::Cancelled)
             } else {
                 Err(TtsFetchError::Network("response receive failed".into()))
@@ -600,7 +691,7 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
         // SAFETY: queries numeric HTTP status code.
         let got_status = unsafe {
             (api.query_headers)(
-                req_handle.raw,
+                req_raw,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 std::ptr::null(),
                 (&mut status as *mut u32).cast::<c_void>(),
@@ -609,7 +700,11 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
             )
         };
         if got_status == 0 {
-            return Err(TtsFetchError::Network("status read failed".into()));
+            return if cancel.is_cancelled() {
+                Err(TtsFetchError::Cancelled)
+            } else {
+                Err(TtsFetchError::Network("status read failed".into()))
+            };
         }
         if !(200..300).contains(&status) {
             return Err(TtsFetchError::Status(status as u16));
@@ -617,21 +712,21 @@ impl OpenAiTtsTransport for WinHttpTtsTransport {
 
         let mut buf = [0u8; 4_800];
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if cancel.is_cancelled() {
                 return Err(TtsFetchError::Cancelled);
             }
             let mut read_bytes: u32 = 0;
-            // SAFETY: reads up to 4800 bytes into `buf`.
+            // SAFETY: reads up to 4800 bytes into `buf`; aborts immediately if `cancel` closes `req_raw`.
             let ok = unsafe {
                 (api.read_data)(
-                    req_handle.raw,
+                    req_raw,
                     buf.as_mut_ptr().cast::<c_void>(),
                     buf.len() as u32,
                     &mut read_bytes,
                 )
             };
             if ok == 0 {
-                return if cancel.load(Ordering::Acquire) {
+                return if cancel.is_cancelled() {
                     Err(TtsFetchError::Cancelled)
                 } else {
                     Err(TtsFetchError::Network("stream read failed".into()))

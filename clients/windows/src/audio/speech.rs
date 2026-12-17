@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::audio::pcm::TARGET_SAMPLE_RATE;
@@ -542,8 +543,10 @@ pub struct SpeechModelManager {
     pub needs_runtime: bool,
     pub removing: Option<String>,
     pub removal_errors: HashMap<String, String>,
+    models_dir: PathBuf,
     tool_builder: SpeechToolBuilder,
     active_child: Arc<Mutex<Option<Child>>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl SpeechModelManager {
@@ -563,9 +566,17 @@ impl SpeechModelManager {
             needs_runtime: false,
             removing: None,
             removal_errors: HashMap::new(),
+            models_dir: models_root(),
             tool_builder: Box::new(tool_builder),
             active_child: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Override the `FREEFALL_MODELS_DIR` passed to the `speech-model` child
+    /// when not already set in the environment (useful for tests).
+    pub fn set_models_dir(&mut self, dir: PathBuf) {
+        self.models_dir = dir;
     }
 
     /// Model currently being downloaded or removed.
@@ -600,27 +611,30 @@ impl SpeechModelManager {
         if self.working().is_some() || !self.flow.begin(id) {
             return Ok(None);
         }
+        self.cancelled.store(false, Ordering::Release);
         self.removal_errors.remove(id);
         let Some(cmd_spec) = (self.tool_builder)(&["install", id]) else {
             self.available = false;
             self.flow.ended();
             return Err("bundled brain speech-model tool not found".into());
         };
-        let mut cmd = Command::new(&cmd_spec.program);
-        cmd.args(&cmd_spec.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("cannot run speech-model install: {e}"))?;
+        let mut cmd = self.build_command(&cmd_spec);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let msg = format!("cannot run speech-model install: {e}");
+                self.flow.install_line(&format!("error {msg}"));
+                self.flow.ended();
+                return Err(msg);
+            }
+        };
         let stdout = child.stdout.take();
         *self.active_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
 
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                if self.flow.working().is_none() {
+                if self.cancelled.load(Ordering::Acquire) || self.flow.working().is_none() {
                     break;
                 }
                 self.flow.install_line(&line);
@@ -630,6 +644,10 @@ impl SpeechModelManager {
 
         if let Some(mut child) = self.active_child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.wait();
+        }
+        if self.cancelled.swap(false, Ordering::AcqRel) {
+            self.flow.cancel();
+            return Ok(None);
         }
         Ok(self.flow.ended())
     }
@@ -663,6 +681,7 @@ impl SpeechModelManager {
 
     /// Cancel an active install/remove by terminating the child process.
     pub fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         if let Some(mut child) = self.active_child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -675,7 +694,29 @@ impl SpeechModelManager {
     pub fn cancel_handle(&self) -> SpeechCancelHandle {
         SpeechCancelHandle {
             active_child: Arc::clone(&self.active_child),
+            cancelled: Arc::clone(&self.cancelled),
         }
+    }
+
+    fn build_command(&self, cmd_spec: &SpeechToolCommand) -> Command {
+        let mut cmd = Command::new(&cmd_spec.program);
+        cmd.args(&cmd_spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Keep the Python brain (`local_speech.py`, which defaults to `~/.freefall/models`
+        // on win32) aligned with `%LOCALAPPDATA%\Freefall\models` used by `detect_model_on_disk`.
+        let env_set = std::env::var_os("FREEFALL_MODELS_DIR").is_some_and(|v| !v.is_empty());
+        if !env_set {
+            cmd.env("FREEFALL_MODELS_DIR", &self.models_dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
     }
 
     fn run_tool_capture(&mut self, action_args: &[&str]) -> Result<(bool, Vec<String>), String> {
@@ -683,11 +724,7 @@ impl SpeechModelManager {
             self.available = false;
             return Err("bundled brain speech-model tool not found".into());
         };
-        let mut cmd = Command::new(&cmd_spec.program);
-        cmd.args(&cmd_spec.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        let mut cmd = self.build_command(&cmd_spec);
         let mut child = cmd.spawn().map_err(|e| format!("cannot run speech-model: {e}"))?;
         let stdout = child.stdout.take();
         *self.active_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
@@ -712,10 +749,12 @@ impl SpeechModelManager {
 #[derive(Clone)]
 pub struct SpeechCancelHandle {
     active_child: Arc<Mutex<Option<Child>>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl SpeechCancelHandle {
     pub fn kill(&self) {
+        self.cancelled.store(true, Ordering::Release);
         if let Some(mut child) = self.active_child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
             let _ = child.wait();

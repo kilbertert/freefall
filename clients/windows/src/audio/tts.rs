@@ -219,17 +219,68 @@ impl TtsFetchError {
     }
 }
 
+/// Cooperative + active-abort cancellation token for an in-flight TTS request.
+///
+/// Calling [`Self::cancel`] flips the atomic flag AND invokes every registered
+/// abort hook (e.g. closing an active WinHTTP `HINTERNET` request handle)
+/// exactly once so blocking network I/O wakes immediately rather than stalling
+/// up to the 20 s HTTP timeout.
+#[derive(Default)]
+pub struct CancelToken {
+    cancelled: AtomicBool,
+    hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Register a one-shot abort hook invoked when [`Self::cancel`] is called.
+    /// If already cancelled, the hook executes immediately.
+    pub fn on_cancel<F>(&self, hook: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            drop(hooks);
+            hook();
+        } else {
+            hooks.push(Box::new(hook));
+        }
+    }
+
+    /// Mark cancelled and run every registered abort hook once (outside the lock).
+    pub fn cancel(&self) {
+        let to_run = {
+            let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            self.cancelled.store(true, Ordering::Release);
+            std::mem::take(&mut *hooks)
+        };
+        for hook in to_run {
+            hook();
+        }
+    }
+}
+
 /// Streaming HTTP transport for OpenAI TTS.
 ///
 /// The real Windows backend (`win::tts::WinHttpTtsTransport`) streams from
-/// `api.openai.com` via `winhttp.dll`. Tests inject a deterministic fake.
+/// `api.openai.com` via `winhttp.dll` and hooks `cancel.on_cancel(...)` to
+/// close the active `HINTERNET` request handle immediately on Stop / PTT / Drop.
+/// Tests inject a deterministic fake.
 pub trait OpenAiTtsTransport: Send + Sync {
     /// Stream response PCM bytes for `request`. Must stop promptly if `cancel`
-    /// becomes `true` or `on_bytes` returns `false`.
+    /// is triggered or `on_bytes` returns `false`.
     fn stream(
         &self,
         request: &OpenAiTtsRequest,
-        cancel: &Arc<AtomicBool>,
+        cancel: &Arc<CancelToken>,
         on_bytes: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), TtsFetchError>;
 }
@@ -239,7 +290,7 @@ pub type TtsErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 struct QueueState {
     queue: VecDeque<String>,
-    active_cancel: Option<Arc<AtomicBool>>,
+    active_cancel: Option<Arc<CancelToken>>,
     working: bool,
     shutdown: bool,
 }
@@ -374,13 +425,15 @@ impl SpeechEngine for OpenAiSpeech {
 
     fn stop(&self) {
         self.inner.generation.fetch_add(1, Ordering::AcqRel);
-        {
+        let active_cancel = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.queue.clear();
-            if let Some(cancel) = &st.active_cancel {
-                cancel.store(true, Ordering::Release);
-            }
+            let cancel = st.active_cancel.clone();
             self.inner.condvar.notify_all();
+            cancel
+        };
+        if let Some(cancel) = active_cancel {
+            cancel.cancel();
         }
         self.inner.sink.flush();
         if let Some(fb) = &self.inner.fallback {
@@ -392,14 +445,16 @@ impl SpeechEngine for OpenAiSpeech {
 impl Drop for OpenAiSpeech {
     fn drop(&mut self) {
         self.inner.generation.fetch_add(1, Ordering::AcqRel);
-        {
+        let active_cancel = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
             st.queue.clear();
-            if let Some(cancel) = &st.active_cancel {
-                cancel.store(true, Ordering::Release);
-            }
+            let cancel = st.active_cancel.clone();
             self.inner.condvar.notify_all();
+            cancel
+        };
+        if let Some(cancel) = active_cancel {
+            cancel.cancel();
         }
         self.inner.sink.flush();
         if let Some(fb) = &self.inner.fallback {
@@ -429,7 +484,7 @@ fn drain_loop(inner: Arc<OpenAiInner>) {
             }
             let text = st.queue.pop_front().expect("queue non-empty");
             let generation = inner.generation.load(Ordering::Acquire);
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(CancelToken::new());
             st.working = true;
             st.active_cancel = Some(Arc::clone(&cancel));
             (text, generation, cancel)
@@ -441,7 +496,7 @@ fn drain_loop(inner: Arc<OpenAiInner>) {
 
         let mut pending: Vec<u8> = Vec::with_capacity(OPENAI_TTS_CHUNK_BYTES * 2);
         let mut played = false;
-        let is_current = || inner.generation.load(Ordering::Acquire) == generation && !cancel.load(Ordering::Acquire);
+        let is_current = || inner.generation.load(Ordering::Acquire) == generation && !cancel.is_cancelled();
 
         let result = inner.transport.stream(&req, &cancel, &mut |bytes| {
             if !is_current() {

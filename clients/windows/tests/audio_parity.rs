@@ -21,7 +21,7 @@ use freefall_windows::audio::live::{
 };
 use freefall_windows::audio::mic::{
     AudioInputDevice, AudioInputListing, ChunkCallback, LevelCallback, MicActivity, MicController, MicPipeline,
-    MicrophoneChoice, MicrophonePermissionState, MicrophoneStream, PcmSink,
+    MicrophoneChoice, MicrophonePermissionState, MicrophoneStream, PcmSink, compose_endpoint_friendly_name,
 };
 use freefall_windows::audio::pcm::{
     AudioLevel, CaptureKind, ChannelLayout, DEFAULT_CHUNK_BYTES, DEFAULT_CHUNK_SAMPLES, InputFormat, LIVE_MIC_STOPPED,
@@ -37,7 +37,7 @@ use freefall_windows::audio::speech::{
     speech_recognition_note, sync_stt_language_toml,
 };
 use freefall_windows::audio::tts::{
-    CLOUD_VOICES, OPENAI_TTS_CHUNK_BYTES, OPENAI_TTS_ENDPOINT, OPENAI_TTS_MAX_CHARS, OPENAI_TTS_MODEL,
+    CLOUD_VOICES, CancelToken, OPENAI_TTS_CHUNK_BYTES, OPENAI_TTS_ENDPOINT, OPENAI_TTS_MAX_CHARS, OPENAI_TTS_MODEL,
     OPENAI_TTS_TIMEOUT_SECS, OpenAiSpeech, OpenAiTtsRequest, OpenAiTtsTransport, SpeechEngine, SpeechEngineKind,
     SpeechSettings, SpokenRepliesController, SystemVoiceInfo, TtsFetchError, openai_speed, sapi_rate,
 };
@@ -663,7 +663,7 @@ fn openai_tts_streams_chunks_falls_back_before_first_chunk_and_never_leaks_key()
         fn stream(
             &self,
             _req: &OpenAiTtsRequest,
-            _cancel: &Arc<AtomicBool>,
+            _cancel: &Arc<CancelToken>,
             on_bytes: &mut dyn FnMut(&[u8]) -> bool,
         ) -> Result<(), TtsFetchError> {
             if self.partial_then_err.swap(false, Ordering::AcqRel) {
@@ -737,22 +737,39 @@ fn tts_instant_cancellation_on_stop_escape_twice_and_ptt_press() {
     struct BlockingTransport {
         entered: Mutex<bool>,
         cv: Condvar,
+        aborted: Arc<(Mutex<bool>, Condvar)>,
+        abort_calls: Arc<AtomicUsize>,
     }
 
     impl OpenAiTtsTransport for BlockingTransport {
         fn stream(
             &self,
             _req: &OpenAiTtsRequest,
-            cancel: &Arc<AtomicBool>,
+            cancel: &Arc<CancelToken>,
             on_bytes: &mut dyn FnMut(&[u8]) -> bool,
         ) -> Result<(), TtsFetchError> {
+            // Register an active-abort hook (same pattern as WinHTTP closing HINTERNET):
+            // the stream blocks on `aborted` without polling until `cancel.cancel()` fires it.
+            let aborted = Arc::clone(&self.aborted);
+            let calls = Arc::clone(&self.abort_calls);
+            cancel.on_cancel(move || {
+                calls.fetch_add(1, Ordering::AcqRel);
+                let mut flag = aborted.0.lock().unwrap();
+                *flag = true;
+                aborted.1.notify_all();
+            });
             {
                 let mut e = self.entered.lock().unwrap();
                 *e = true;
                 self.cv.notify_all();
             }
-            while !cancel.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
+            let mut flag = self.aborted.0.lock().unwrap();
+            while !*flag {
+                flag = self.aborted.1.wait_timeout(flag, Duration::from_secs(5)).unwrap().0;
+                assert!(
+                    *flag,
+                    "blocking transport must be woken immediately by CancelToken::on_cancel"
+                );
             }
             let _ = on_bytes(&vec![0x55; OPENAI_TTS_CHUNK_BYTES]);
             Err(TtsFetchError::Cancelled)
@@ -761,9 +778,12 @@ fn tts_instant_cancellation_on_stop_escape_twice_and_ptt_press() {
 
     let sink = Arc::new(RecordingSink::default());
     let fallback = FakeSystemEngine::new();
+    let abort_calls = Arc::new(AtomicUsize::new(0));
     let transport = Arc::new(BlockingTransport {
         entered: Mutex::new(false),
         cv: Condvar::new(),
+        aborted: Arc::new((Mutex::new(false), Condvar::new())),
+        abort_calls: Arc::clone(&abort_calls),
     });
 
     let mut ctrl = SpokenRepliesController::new();
@@ -811,6 +831,11 @@ fn tts_instant_cancellation_on_stop_escape_twice_and_ptt_press() {
         }
     }
     ctrl.cancel_on_ptt_press();
+    assert_eq!(
+        abort_calls.load(Ordering::Acquire),
+        1,
+        "active abort hook fired exactly once"
+    );
     assert!(sink.flushes() >= 1);
     assert!(fallback.stops() >= 1);
     assert_eq!(sink.total_bytes(), 0); // cancelled chunk never played!
@@ -1042,6 +1067,132 @@ fn speech_install_state_machine_and_bundled_tool_runner() {
     assert!(!missing_mgr.available);
     missing_mgr.cancel();
     assert_eq!(missing_mgr.working(), None);
+
+    // Spawn failure in `install()` unlocks `working()` and marks model Failed so retries work!
+    let mut bad_spawn_mgr = SpeechModelManager::with_tool(|_| {
+        Some(SpeechToolCommand {
+            program: PathBuf::from("freefall-nonexistent-speech-tool-xyz"),
+            args: vec![],
+        })
+    });
+    assert!(bad_spawn_mgr.install("parakeet:v3", |_| {}).is_err());
+    assert_eq!(bad_spawn_mgr.working(), None, "spawn failure must unlock working");
+    assert!(matches!(
+        bad_spawn_mgr.flow.state("parakeet:v3"),
+        SpeechModelState::Failed(_)
+    ));
+    // Subsequent install attempt is NOT permanently blocked by stale working state.
+    assert!(bad_spawn_mgr.install("whisper:small", |_| {}).is_err());
+    assert_eq!(bad_spawn_mgr.working(), None);
+
+    // CancelToken executes abort hooks at most once, and runs immediately if already cancelled.
+    let token = CancelToken::new();
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let h1 = Arc::clone(&hook_hits);
+    token.on_cancel(move || {
+        h1.fetch_add(1, Ordering::AcqRel);
+    });
+    token.cancel();
+    token.cancel();
+    assert_eq!(hook_hits.load(Ordering::Acquire), 1);
+    let h2 = Arc::clone(&hook_hits);
+    token.on_cancel(move || {
+        h2.fetch_add(1, Ordering::AcqRel);
+    });
+    assert_eq!(hook_hits.load(Ordering::Acquire), 2);
+
+    // Windows endpoint friendly-name composition (PKEY_Device_FriendlyName ,14 vs ,2 + {b3f8fa53...},6).
+    assert_eq!(
+        compose_endpoint_friendly_name(Some("Microphone (USB Audio)"), Some("Microphone"), Some("USB Audio"))
+            .as_deref(),
+        Some("Microphone (USB Audio)")
+    );
+    assert_eq!(
+        compose_endpoint_friendly_name(None, Some("Microphone"), Some("Blue Yeti")).as_deref(),
+        Some("Microphone (Blue Yeti)")
+    );
+    assert_eq!(
+        compose_endpoint_friendly_name(None, Some("Blue Yeti"), Some("Blue Yeti")).as_deref(),
+        Some("Blue Yeti")
+    );
+    assert_eq!(
+        compose_endpoint_friendly_name(None, Some("Microphone"), None).as_deref(),
+        Some("Microphone")
+    );
+    assert_eq!(
+        compose_endpoint_friendly_name(None, None, Some("Realtek(R) Audio")).as_deref(),
+        Some("Realtek(R) Audio")
+    );
+    assert_eq!(compose_endpoint_friendly_name(None, Some(" "), None), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn speech_model_manager_cross_thread_cancel_leaves_missing_and_sets_models_dir_env() {
+    let dir = temp_test_dir("cancel-env");
+    let custom_models_dir = dir.join("custom-models-root");
+    let env_out = dir.join("env.txt");
+
+    // 1. Subprocess receives FREEFALL_MODELS_DIR aligned with models_dir when unset.
+    let env_script = dir.join("check-env.sh");
+    fs::write(
+        &env_script,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$FREEFALL_MODELS_DIR\" > \"{}\"\necho \"parakeet:v3 missing\"\n",
+            env_out.display()
+        ),
+    )
+    .unwrap();
+    let s1 = env_script.clone();
+    let mut env_mgr = SpeechModelManager::with_tool(move |args| {
+        let mut a = vec![s1.to_string_lossy().into_owned()];
+        a.extend(args.iter().map(|s| (*s).to_string()));
+        Some(SpeechToolCommand {
+            program: PathBuf::from("sh"),
+            args: a,
+        })
+    });
+    env_mgr.set_models_dir(custom_models_dir.clone());
+    env_mgr.refresh().unwrap();
+    if std::env::var_os("FREEFALL_MODELS_DIR").is_none_or(|v| v.is_empty()) {
+        assert_eq!(
+            fs::read_to_string(&env_out).unwrap(),
+            custom_models_dir.to_string_lossy()
+        );
+    }
+
+    // 2. Cross-thread SpeechCancelHandle::kill() leaves model Missing (NOT Failed!).
+    let slow_script = dir.join("slow-install.sh");
+    fs::write(&slow_script, "#!/bin/sh\necho \"progress 0.25\"\nexec sleep 30\n").unwrap();
+    let s2 = slow_script.clone();
+    let mut mgr = SpeechModelManager::with_tool(move |args| {
+        let mut a = vec![s2.to_string_lossy().into_owned()];
+        a.extend(args.iter().map(|s| (*s).to_string()));
+        Some(SpeechToolCommand {
+            program: PathBuf::from("sh"),
+            args: a,
+        })
+    });
+    let cancel_handle = mgr.cancel_handle();
+    let mut killed = false;
+    let res = mgr
+        .install("whisper:turbo", |state| {
+            if !killed && *state == SpeechModelState::Downloading(0.25) {
+                killed = true;
+                let h = cancel_handle.clone();
+                std::thread::spawn(move || h.kill());
+            }
+        })
+        .unwrap();
+    assert_eq!(res, None);
+    assert_eq!(mgr.working(), None);
+    assert_eq!(
+        mgr.flow.state("whisper:turbo"),
+        SpeechModelState::Missing,
+        "user cancellation via SpeechCancelHandle must leave model Missing, not Failed"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

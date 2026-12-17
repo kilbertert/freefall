@@ -36,6 +36,31 @@ impl AudioInputDevice {
     }
 }
 
+/// Compose a Windows audio endpoint display name from MMDevices registry
+/// properties (`PKEY_Device_FriendlyName` `,14`, `PKEY_Device_DeviceDesc` `,2`,
+/// and `PKEY_DeviceInterface_FriendlyName` `{b3f8fa53-...},6`).
+///
+/// Prefers `,14` when present; otherwise combines `"{desc} ({iface})"` so
+/// multiple `"Microphone"` endpoints remain distinguishable.
+pub fn compose_endpoint_friendly_name(
+    friendly: Option<&str>,
+    desc: Option<&str>,
+    iface: Option<&str>,
+) -> Option<String> {
+    if let Some(f) = friendly.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(f.to_string());
+    }
+    let desc = desc.map(str::trim).filter(|s| !s.is_empty());
+    let iface = iface.map(str::trim).filter(|s| !s.is_empty());
+    match (desc, iface) {
+        (Some(d), Some(i)) if d.eq_ignore_ascii_case(i) => Some(d.to_string()),
+        (Some(d), Some(i)) => Some(format!("{d} ({i})")),
+        (Some(d), None) => Some(d.to_string()),
+        (None, Some(i)) => Some(i.to_string()),
+        (None, None) => None,
+    }
+}
+
 /// Resolves a saved microphone UID against the currently connected devices.
 pub struct MicrophoneChoice;
 

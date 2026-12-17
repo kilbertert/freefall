@@ -34,6 +34,7 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 
 use crate::audio::mic::{
     AudioInputDevice, AudioInputListing, ChunkCallback, LevelCallback, MicPipeline, MicrophoneStream, PcmSink,
+    compose_endpoint_friendly_name,
 };
 use crate::audio::pcm::{AudioLevel, InputFormat, PcmChunker, TARGET_CHANNELS, TARGET_SAMPLE_RATE};
 
@@ -232,10 +233,16 @@ fn read_endpoint_friendly_name(endpoint_id: &str) -> Option<String> {
     let guid_part = endpoint_id.rsplit_once('.').map_or(endpoint_id, |(_, g)| g);
     let subkey =
         format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture\\{guid_part}\\Properties");
-    // PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0},14
-    // PKEY_Device_DeviceDesc  = {a45c254e-df1c-4efd-8020-67d146a850e0},2
-    read_reg_sz(HKEY_LOCAL_MACHINE, &subkey, "{a45c254e-df1c-4efd-8020-67d146a850e0},14")
-        .or_else(|| read_reg_sz(HKEY_LOCAL_MACHINE, &subkey, "{a45c254e-df1c-4efd-8020-67d146a850e0},2"))
+    // PKEY_Device_FriendlyName          = {a45c254e-df1c-4efd-8020-67d146a850e0},14
+    // PKEY_Device_DeviceDesc            = {a45c254e-df1c-4efd-8020-67d146a850e0},2
+    // PKEY_DeviceInterface_FriendlyName = {b3f8fa53-0004-438e-9003-51a46e139bfc},6
+    let friendly = read_reg_sz(HKEY_LOCAL_MACHINE, &subkey, "{a45c254e-df1c-4efd-8020-67d146a850e0},14");
+    if friendly.is_some() {
+        return friendly;
+    }
+    let desc = read_reg_sz(HKEY_LOCAL_MACHINE, &subkey, "{a45c254e-df1c-4efd-8020-67d146a850e0},2");
+    let iface = read_reg_sz(HKEY_LOCAL_MACHINE, &subkey, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
+    compose_endpoint_friendly_name(None, desc.as_deref(), iface.as_deref())
 }
 
 fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
@@ -604,8 +611,13 @@ impl VoicePlayer {
 
     fn ensure_started(&self) {
         let mut guard = self.thread.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            return;
+        if let Some(handle) = guard.as_ref() {
+            if !handle.is_finished() {
+                return;
+            }
+            if let Some(done) = guard.take() {
+                let _ = done.join();
+            }
         }
         self.shared.stop_flag.store(false, Ordering::Release);
         self.shared.stop_event.reset();
@@ -733,17 +745,25 @@ fn render_thread(shared: Arc<PlaybackShared>) {
         if current_epoch != last_epoch || wait.0 == WAIT_OBJECT_0.0 + 2 {
             last_epoch = current_epoch;
             // Instant barge-in / Stop hardware flush: Stop -> Reset -> Start.
+            // If the output endpoint was invalidated, exit so the next `play()` re-opens it.
             // SAFETY: valid initialized audio client.
-            unsafe {
-                let _ = client.Stop();
-                let _ = client.Reset();
-                let _ = client.Start();
+            let flush_ok = unsafe {
+                client
+                    .Stop()
+                    .and_then(|()| client.Reset())
+                    .and_then(|()| client.Start())
+            };
+            if flush_ok.is_err() {
+                break;
             }
             continue;
         }
 
         // SAFETY: query frames currently queued in the WASAPI endpoint buffer.
-        let padding = unsafe { client.GetCurrentPadding() }.unwrap_or(buffer_frames);
+        // Exit on device invalidation/error so `ensure_started()` re-opens default output.
+        let Ok(padding) = (unsafe { client.GetCurrentPadding() }) else {
+            break;
+        };
         let available = buffer_frames.saturating_sub(padding) as usize;
         if available == 0 {
             continue;
@@ -763,15 +783,18 @@ fn render_thread(shared: Arc<PlaybackShared>) {
             continue;
         }
         // SAFETY: `frames_to_write <= available`; released immediately after copying.
-        if let Ok(dst) = unsafe { render.GetBuffer(frames_to_write) } {
-            if !dst.is_null() {
-                // SAFETY: `dst` has space for `frames_to_write * 2` bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-                }
+        let Ok(dst) = (unsafe { render.GetBuffer(frames_to_write) }) else {
+            break;
+        };
+        if !dst.is_null() {
+            // SAFETY: `dst` has space for `frames_to_write * 2` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
             }
-            // SAFETY: releases the exact frames acquired above.
-            let _ = unsafe { render.ReleaseBuffer(frames_to_write, 0) };
+        }
+        // SAFETY: releases the exact frames acquired above.
+        if unsafe { render.ReleaseBuffer(frames_to_write, 0) }.is_err() {
+            break;
         }
     }
 
