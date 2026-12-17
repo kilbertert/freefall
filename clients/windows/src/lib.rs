@@ -32,6 +32,7 @@ pub mod overlay;
 pub mod secure_mask;
 pub mod state;
 pub mod subcommands;
+pub mod ui;
 pub mod uia;
 pub mod winlist;
 

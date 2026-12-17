@@ -13,7 +13,9 @@ pub mod open;
 pub mod overlay;
 pub mod probe;
 pub mod startup;
+pub mod tray;
 pub mod tts;
+pub mod window_host;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
