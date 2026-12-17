@@ -71,6 +71,14 @@ fn same_events_media_header_and_modes() {
     for cap in CAPABILITIES {
         assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
     }
+    let spec_caps: Vec<String> = s["x-capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    let all_caps: Vec<String> = ALL_CAPABILITIES.iter().map(|c| c.to_string()).collect();
+    assert_eq!(spec_caps, all_caps);
 }
 
 #[test]
@@ -94,13 +102,26 @@ fn client_payloads_fit_the_spec() {
             mode: Mode::Background,
             input_backend: "uia".into(),
             target_app: Some("FixtureApp".into()),
-            capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
-            drive_consent: None,
+            capabilities: Capabilities::desktop(true, true, false, true).to_wire(),
+            drive_consent: Some(false),
+            capture: Some(Capture::App),
+            confirmations: Some(false),
             platform: Some("windows".into()),
+            app_notes: Some(false),
             owner_nonce: Some("0123456789abcdef".repeat(4)),
             owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
         },
     );
+    keys_fit(
+        &s,
+        "InputTextAppend",
+        &InputTextAppend::new("show me a dry run")
+            .with_replay(true)
+            .with_routine_only(false)
+            .with_spoken(false),
+    );
+    keys_fit(&s, "Empty", &InputAudioEnd::empty());
+    keys_fit(&s, "Empty", &LiveStop::default());
     let platforms: Vec<&str> = s["$defs"]["SessionCreate"]["properties"]["platform"]["enum"]
         .as_array()
         .unwrap()
@@ -158,10 +179,60 @@ fn client_payloads_fit_the_spec() {
         &ClientState {
             held: vec![],
             frontmost_app: None,
+            frontmost_bundle: Some("com.example.app".into()),
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
+            ax_focus: Some(AxFocus {
+                role: "button".into(),
+                title: "Send".into(),
+                context: Some("Compose".into()),
+                after_cmd: Some("0001".into()),
+            }),
+            frames_held: Some("passwordField".into()),
+            frames_held_since: Some(1.5),
         },
     );
+    keys_fit(&s, "TaskAction", &TaskAction::new(1i64));
+    keys_fit(&s, "TaskAction", &TaskAction::new("t_1"));
+    keys_fit(
+        &s,
+        "LiveStart",
+        &LiveStart::new().with_provider(DEFAULT_LIVE_PROVIDER).with_speak(true),
+    );
+    keys_fit(&s, "MemorySet", &MemorySet::capped("Stated preferences: I use Arc"));
+    keys_fit(
+        &s,
+        "RoutinesSet",
+        &RoutinesSet {
+            routines: vec![Routine {
+                name: "weekly report".into(),
+                plan: RoutinePlan {
+                    request: "Export this week".into(),
+                    target: "FixtureApp".into(),
+                    steps: vec![
+                        RoutineStep::press("button", "Export"),
+                        RoutineStep::focus("field", "Notes"),
+                        RoutineStep::type_word("field", "Notes", 2),
+                        RoutineStep::plan(),
+                    ],
+                },
+            }],
+        },
+    );
+    keys_fit(
+        &s,
+        "AnswerInsert",
+        &AnswerInsert::sanitized("The meeting is at 3 pm.").unwrap(),
+    );
+    for draw_ev in [
+        DrawEvent::cleared(true),
+        DrawEvent::dismissed(vec!["save".into()], true),
+        DrawEvent::moved(vec!["box_1".into()], false),
+        DrawEvent::paused(true),
+        DrawEvent::resumed(true),
+    ] {
+        keys_fit(&s, "DrawEvent", &draw_ev);
+    }
     let me = TargetBinding { pid: 1, start_time: 2 };
     let node = AxNode {
         role: "button".into(),
@@ -190,6 +261,11 @@ fn client_payloads_fit_the_spec() {
             unchanged: None,
         },
     );
+    let mut enriched = els[0].clone();
+    enriched.help = Some("Run action".into());
+    enriched.ancestor = Some("Toolbar".into());
+    enriched.layer = Some("dialog".into());
+    keys_fit(&s, "AXElement", &enriched);
     keys_fit(
         &s,
         "AXResult",
@@ -197,6 +273,7 @@ fn client_payloads_fit_the_spec() {
             query_id: "q".into(),
             app: None,
             elements: els,
+            windows: Some(vec![[0, 0, 10, 10]]),
             frame: Some([10, 10]),
         },
     );
@@ -214,8 +291,10 @@ fn every_brain_example_parses() {
         }
         for kind in def["x-events"].as_array().into_iter().flatten() {
             for example in def["examples"].as_array().into_iter().flatten() {
-                let env = json!({"type": kind, "id": "e", "session": "s", "ts": 1.0, "data": example});
-                BrainEvent::parse(&env.to_string()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
+                let kind_str = kind.as_str().unwrap();
+                let env = json!({"type": kind_str, "id": "e", "session": "s", "ts": 1.0, "data": example});
+                let ev = BrainEvent::parse(&env.to_string()).unwrap_or_else(|e| panic!("{name} {kind_str}: {e}"));
+                assert_eq!(ev.kind(), kind_str);
                 parsed += 1;
             }
         }
