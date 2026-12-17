@@ -1,15 +1,17 @@
 <!--
-  Freefall for Windows: the client binary and the bundled brain (python.org's
-  signed embeddable CPython with the brain and its pinned dependencies). WiX
-  Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
-  files and passes the three variables below.
-  Per-machine install into Program Files; bin\ goes on PATH. A Start menu
-  entry "Freefall" runs freefall.cmd, which starts the brain and asks for
-  tasks. The installer shows the license, progress, and a last page that says
-  where Freefall went and how to start it. Apps and features lists it.
+  Freefall for Windows: the native desktop app (Freefall.exe), the CLI client
+  (freefall-windows.exe), and the bundled brain (python.org's signed embeddable
+  CPython with the brain and its pinned dependencies). WiX Toolset 5 and its UI
+  extension, built by build-msi.ps1, which stages the files and passes the
+  three variables below.
+  Per-machine install into Program Files; bin\ goes on PATH. Start menu entries
+  launch the desktop tray app ("Freefall" -> bin\Freefall.exe, no console
+  window) and the terminal launcher ("Freefall (Terminal)" -> freefall.cmd).
+  The installer shows the license, progress, and a last page that says where
+  Freefall went and how to start it. Apps and features lists it.
 
   Built on the public msi job, which also installs it, checks the Start menu
-  entry and the Apps and features entry, and removes it (check-msi.ps1).
+  entries and the Apps and features entry, and removes it (check-msi.ps1).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
@@ -42,18 +44,28 @@
       <Environment Id="FreefallPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
     </Component>
 
-    <!-- The Start menu entry, for all users (ProgramMenuFolder is the common
-         Start menu in a per-machine install). cmd.exe runs the launcher, so
-         no new program ships for it. A shortcut's component needs a registry
-         key path under HKCU (ICE43), as in WiX's own Start menu example. -->
+    <!-- Start menu entries for all users (ProgramMenuFolder is the common Start
+         menu in a per-machine install). "Freefall" launches the native desktop
+         tray app (bin\Freefall.exe, GUI subsystem, no console flash);
+         "Freefall (Terminal)" launches the terminal dry-run wrapper
+         (freefall.cmd). Each shortcut component carries its own HKCU registry
+         KeyPath (ICE43), as in WiX's Start menu guidelines. -->
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuEntry" Guid="3F6C1B7A-9D2E-4E51-A8C4-6B0F2D9E7C13">
         <Shortcut Id="FreefallStart"
                   Name="Freefall"
-                  Description="Start the Freefall brain and give it tasks"
-                  Target="[INSTALLFOLDER]freefall.cmd"
+                  Description="Launch the Freefall desktop companion"
+                  Target="[INSTALLFOLDER]bin\Freefall.exe"
                   WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="StartMenuTerminalEntry" Guid="7A4D92E1-5C18-4F6B-B3A2-19E04C8D6F25">
+        <Shortcut Id="FreefallTerminalStart"
+                  Name="Freefall (Terminal)"
+                  Description="Start the Freefall brain and give it tasks in a terminal"
+                  Target="[INSTALLFOLDER]freefall.cmd"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuTerminalEntry" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
 
@@ -61,6 +73,7 @@
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
       <ComponentRef Id="StartMenuEntry" />
+      <ComponentRef Id="StartMenuTerminalEntry" />
     </Feature>
 
     <!-- License, progress and a last page. The last page names the folder,

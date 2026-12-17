@@ -1,14 +1,92 @@
 # Freefall for Windows
 
-The Windows client: the shared Rust core (`../core`) plus real Windows
-backends. One binary, `freefall-windows`, talks to the brain over the loopback
-WebSocket like the macOS app does.
+Freefall for Windows ships two native Rust executables built on the shared core
+(`../core`) and real Windows backends, talking to the bundled Python brain over
+the loopback WebSocket like the macOS app does:
 
+1. **`Freefall.exe` (Desktop GUI App)** — Windows GUI subsystem binary
+   (`windows_subsystem = "windows"`, no flashing console window) launched from
+   the Start menu entry **Freefall**:
+   - **System Tray (`Shell_NotifyIconW`)**: monochrome Drop mark with an active
+     Canopy orange indicator dot, live disclosure tooltip, left-click popover
+     toggle, right-click menu (`Open Freefall`, mode switcher, updates,
+     Settings, History, Quit), and single-instance reopen signaling.
+   - **Command Box & 360px Popover**: ask field, push-to-talk shortcut hint,
+     Live duplex toggle, 4-mode segmented switch (`Dry-run`, `Background`,
+     `Drive`, `Guide`), live disclosure row, one-click model offer banner,
+     activity timeline (`Answer`, `Now`, `Recent`), and work-area screen
+     clamping.
+   - **720×700 Interactive Onboarding**: 5-step flow across 3 tabs (`Agent`,
+     `Permissions`, `Voice`) plus disclosure gate (`Share`) and `168px`
+     6-phase Practice stage, crash/relaunch resume, and `"Run onboarding
+     again"`.
+   - **700×520 7-Pane Settings**: `General`, `Voice`, `Models`, `Safety`,
+     `Shortcuts` (with `Ctrl+Space` IME conflict migration to
+     `Ctrl+Shift+Space`), `Privacy` (Whole screen vs Private mode, Memory,
+     per-app notes, redacted diagnostic report), and `About` (built-in updates
+     with Authenticode verification and 2-failure rollback).
+   - **780×520 6-Clock History**: searchable `Today` / `Yesterday` / `Earlier`
+     task list (200-record retention), per-step 6-clock stacked bars (`See`,
+     `Send`, `Think`, `Act`, `App`, `Check` + amber confirmation wait hatch),
+     and `Replay in Dry-run`.
+   - **60 Hz Companion Buddy & Guide Drawing Overlay**: Direct2D/DirectWrite
+     layered topmost overlay (`WS_EX_LAYERED`, dynamic `WS_EX_TRANSPARENT`,
+     `WDA_EXCLUDEFROMCAPTURE`), 8 Buddy states, quadratic Bezier flights,
+     speech/transcript bubble, hover-paused confirmation countdown pill with
+     `EVENT_TAG` injection guard, and all 15 Guide drawing shapes + `NoteCard`
+     / `AnswerCard` + 8 Hz window/element tracking.
+   - **Voice, TTS, On-Device Local STT & Live Duplex**: PTT-only WASAPI
+     capture (`24 kHz` mono PCM16LE, `40 ms` chunks, discrete channel-0 rule),
+     SAPI5/OneCore & OpenAI TTS with instant cancellation, 4 on-device STT
+     models (`parakeet:v3` default, `canary:180m-flash`, `whisper:small`,
+     `whisper:turbo`), and Live full-duplex audio with interrupt flush.
+   - **Windows Credential Manager**: API keys stored exclusively under
+     `ai.freefall.app:<ENV_VAR>` (`CredWriteW`/`CredReadW`/`CredDeleteW`),
+     never written to disk or logs, injected only into the owned brain's
+     environment.
+
+   Desktop CLI flags (all isolated from user settings and credentials):
+
+   ```powershell
+   Freefall                                             # launch single-instance desktop app
+   Freefall --shot popover|onboarding|settings|history|overlay|disclosure [--theme light|dark] [--out FILE]
+   Freefall --render-onboarding DIR                     # render all 15 onboarding states (light & dark = 30 PNGs)
+   Freefall --self-test DIR                             # isolated Demo onboarding, disclosure-gate & dry-run check
+   Freefall --version                                   # print version and exit 0
+   Freefall --help                                      # print usage and exit 0
+   ```
+
+2. **`freefall-windows.exe` (Terminal CLI Client)** — available on `PATH` and
+   via the Start menu entry **Freefall (Terminal)** (`freefall.cmd`):
+
+   ```powershell
+   freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
+                    [--mode dry-run|background|guide] [--private APP] [--seconds N]
+   freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
+   # Subcommands (parity with macOS freefall-client):
+   #   connect, act, ax, locate, read, elements, overlay-demo, draw-shots, doctor, update
+   ```
+
+## Quick Install (One-Line PowerShell Installer)
+
+Install the latest Windows x64 MSI from GitHub Releases with strict HTTPS-only
+downloads and mandatory `SHA256SUMS` verification before `msiexec.exe` runs:
+
+```powershell
+irm https://raw.githubusercontent.com/walidboulanouar/freefall/main/scripts/install.ps1 | iex
 ```
-freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
-freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
+
+Or run `scripts/install.ps1` with explicit options:
+
+```powershell
+pwsh scripts/install.ps1 -Version 0.3.0 -DryRun      # download & verify SHA-256 without installing
+pwsh scripts/install.ps1 -Version 0.3.0 -Quiet       # verify SHA-256 and install silently (/qn)
+pwsh scripts/install.ps1 -Repo owner/freefall        # install from a specific repository
 ```
+
+Cleartext `http://` URLs (including redirects), missing `SHA256SUMS` entries,
+malformed digests, and hash mismatches fail closed before `msiexec.exe` is
+ever invoked.
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
@@ -116,13 +194,15 @@ particular apps, Windows versions and display configurations.
 ## Packaging
 
 `packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
-the release client in `bin\` (added to PATH), the python.org Windows
-embeddable Python in `brain\python\` (version and SHA-256 pinned in the
-script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
-`bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
-folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
-and `freefall-windows` both work by name in a new terminal (public #1105).
+both release binaries — `bin\Freefall.exe` (GUI desktop app) and
+`bin\freefall-windows.exe` (CLI client) — plus `bin\freefall-brain.cmd` on the
+machine `PATH`, the python.org Windows embeddable Python in `brain\python\`
+(version and SHA-256 pinned in the script), the brain and its dependencies next
+to it, `freefall-brain.cmd` to start it on loopback, and `freefall.cmd`, the
+terminal dry-run launcher. Only `bin\` goes on `PATH`, so
+`bin\freefall-brain.cmd` delegates one folder up: `Freefall.exe`,
+`freefall-windows.exe`, and `freefall-brain.cmd` (arguments pass through, e.g.
+`--port 8799`) all work by name in a new terminal (public #1105).
 
 - **Started by hand.** `freefall-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`
@@ -179,37 +259,43 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the
-  Start menu (WiX's UI extension, pinned to the WiX version). The Start menu
-  entry "Freefall" (all users) runs `freefall.cmd`. It first says that the
-  Windows preview plans each task and shows what it would do, and does not
-  click or type yet. It starts the brain in its own minimized window through
-  `freefall-brain.cmd`, unless a brain already answers. It waits up to a
-  minute for the connection check to pass (`freefall-windows --fake` with no
-  task: fake backends, so the check installs no input hooks and captures no
-  screen), then asks for tasks and runs each one with `freefall-windows` in
-  dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
-  the build writes them with CRLF line ends. Apps and features lists Freefall
-  with links to the project and its issues, and removes it.
+  Start menu (WiX's UI extension, pinned to the WiX version). Two Start menu
+  entries are created for all users (each with its own ICE43 HKCU registry
+  KeyPath):
+  1. **Freefall** — launches `[INSTALLFOLDER]bin\Freefall.exe` (the native
+     desktop tray app, GUI subsystem, no flashing console window).
+  2. **Freefall (Terminal)** — launches `[INSTALLFOLDER]freefall.cmd`, which
+     starts the bundled brain in a minimized window unless one already answers
+     (probed via `freefall-windows --fake`) and prompts for dry-run tasks.
+     `build-msi.ps1` writes all `.cmd` launchers with CRLF line ends. Apps and
+     features lists Freefall with links to the project and its issues, and
+     removes it cleanly.
 - **Package check.** Before installing anything, the `msi` CI job and the
   release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
-  the MSI's own database and fails unless it ships `freefall.cmd`, both
-  `freefall-brain.cmd` copies, the client, the brain's `python.exe` and
-  `LICENSE.txt`, the Start menu entry running `freefall.cmd`, the PATH entry,
-  the setup pages and the upgrade code. The v0.2.0 MSI had no launchers, no
-  Start menu entry and no setup pages (public #1440, #1462). The same script
-  runs locally with msitools: `python3 scripts/ci/check_msi.py tables <msi>`.
-- **No Visual C++ runtime needed.** The client links the C runtime in
-  (`+crt-static`): a clean Windows has no Visual C++ runtime, and the
-  v0.2.0 client needed `VCRUNTIME140.dll`. The CI runners have that runtime,
-  so the build checks the client's imports (`check_msi.py imports`) instead.
+  the MSI's own database and fails unless it ships `bin\Freefall.exe`,
+  `bin\freefall-windows.exe`, `freefall.cmd`, both `freefall-brain.cmd`
+  copies, the brain's `python.exe` and `LICENSE.txt`, both Start menu entries
+  (`Freefall` -> `bin\Freefall.exe` and `Freefall (Terminal)` ->
+  `freefall.cmd`), the machine `PATH` entry, the setup pages and the upgrade
+  code (`8CE23E8A-4ACA-422D-93C7-FC73103F1D20`). The same script runs locally
+  with msitools: `python3 scripts/ci/check_msi.py tables <msi>`.
+- **No Visual C++ runtime needed.** Both `Freefall.exe` and
+  `freefall-windows.exe` link the C runtime statically (`+crt-static`): a clean
+  Windows has no Visual C++ runtime, and the v0.2.0 client needed
+  `VCRUNTIME140.dll`. The CI runners have that runtime, so `build-msi.ps1` runs
+  `check_msi.py imports` on both `.exe` binaries and fails if either imports a
+  Visual C++ runtime DLL.
 - **Install check.** The `msi` CI job and the release job run
   `packaging/check-msi.ps1` on the runner after the build. It installs the
   MSI silently and checks the Apps and features entry (name, version,
-  publisher, uninstall command), the Start menu entry and its target, the
-  installed files, that the installed brain imports, and, with the PATH a
-  new terminal gets, that `freefall-brain.cmd` and `freefall-windows` are
-  found by name and the brain starts by name. Then it uninstalls
-  and checks that the entry, the Start menu entry and the folder are gone.
+  publisher, uninstall command), both Start menu entries and their targets,
+  all installed files (including `bin\Freefall.exe` and
+  `bin\freefall-windows.exe`), that the installed brain imports, and, with the
+  `PATH` a new terminal gets, that `Freefall.exe` (`--version`),
+  `freefall-windows.exe`, and `freefall-brain.cmd` (`--help`) resolve to `bin\`
+  and run by name. Then it uninstalls and checks that the Apps entry, both
+  Start menu entries, the install folder, and the machine `PATH` entry are all
+  gone.
 
 - **Signed Python.** Windows Smart App Control, which runs only signed or
   reputable code, blocked the unsigned `_asyncio.pyd` and `_overlapped.pyd` of
