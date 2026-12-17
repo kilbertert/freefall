@@ -1325,6 +1325,33 @@ pub fn measure_text(text: &str, size: f64) -> f64 {
     text.chars().map(|ch| glyph_for(ch).advance * size).sum()
 }
 
+/// Truncate `text` with a trailing `…` so its measured width never exceeds `max_width` DIPs.
+pub fn truncate_text_to_width(text: &str, size: f64, max_width: f64) -> String {
+    if measure_text(text, size) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis_w = measure_text("…", size);
+    if max_width <= ellipsis_w {
+        return "…".to_string();
+    }
+    let budget = max_width - ellipsis_w;
+    let mut out = String::new();
+    let mut width = 0.0;
+    for ch in text.chars() {
+        let cw = glyph_for(ch).advance * size;
+        if width + cw > budget {
+            break;
+        }
+        out.push(ch);
+        width += cw;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
 /// Word-wrap `text` into at most `max_lines` lines fitting `max_width` DIPs.
 pub fn wrap_text(text: &str, size: f64, max_width: f64, max_lines: usize) -> Vec<String> {
     if text.is_empty() || max_lines == 0 {
@@ -1688,11 +1715,12 @@ pub fn render_confirm_pill(
         pal.ink,
     );
 
-    // Summary text + "in N s" callout.
+    // Summary text (strictly truncated to 240 DIPs) + "in N s" callout.
     let text_y = frame.y + (frame.height - 11.5) * 0.5;
     let summary_x = frame.x + 6.0 + 22.0 + 8.0;
+    let fitted_summary = truncate_text_to_width(&confirm.summary, typography::LABEL.size, 240.0);
     canvas.draw_text(
-        &confirm.summary,
+        &fitted_summary,
         Point::new(summary_x, text_y),
         typography::LABEL,
         pal.ink,
@@ -1890,7 +1918,8 @@ pub fn render_ink_layer(canvas: &mut Canvas, inks: &[Ink], origin: Point, time: 
                 if let Some(txt) = &ink.text
                     && !txt.is_empty()
                 {
-                    let tw = measure_text(txt, typography::HEADLINE.size).min(280.0);
+                    let fitted = truncate_text_to_width(txt, typography::HEADLINE.size, 280.0);
+                    let tw = measure_text(&fitted, typography::HEADLINE.size).min(280.0);
                     let w = tw + 20.0;
                     let h = typography::HEADLINE.size + 12.0;
                     let below = r.max_y() + 10.0 + h < screen_h;
@@ -1899,7 +1928,7 @@ pub fn render_ink_layer(canvas: &mut Canvas, inks: &[Ink], origin: Point, time: 
                     let box_r = Rect::new(x, y, w, h);
                     canvas.fill_rounded_rect(box_r, h * 0.5, col);
                     canvas.draw_text(
-                        txt,
+                        &fitted,
                         Point::new(box_r.x + 10.0, box_r.y + 5.5),
                         typography::HEADLINE,
                         Rgba::white(op),
@@ -1943,10 +1972,10 @@ pub fn render_overlay_frame(
     let tip = pose.tip - origin;
     let center = Point::new(tip.x + buddy::TIP_TO_CENTER.0, tip.y + buddy::TIP_TO_CENTER.1);
     let screen_size = Size::new(canvas.logical_width, canvas.logical_height);
+    let screen_local = Rect::new(0.0, 0.0, canvas.logical_width, canvas.logical_height);
     let screen_global = Rect::new(origin.x, origin.y, canvas.logical_width, canvas.logical_height);
-    let on_screen = Rect::new(0.0, 0.0, canvas.logical_width, canvas.logical_height)
-        .inset_by(-60.0, -60.0)
-        .contains(tip);
+    let owns_tip = screen_local.contains_half_open(tip);
+    let on_screen = owns_tip || screen_local.inset_by(-28.0, -28.0).contains(tip);
 
     // 1. Legacy Ink layer.
     if !model.ink.is_empty() {
@@ -1995,12 +2024,15 @@ pub fn render_overlay_frame(
         },
     );
 
-    // 5. Speech / transcript bubble.
+    // 5. Speech / transcript bubble & 6. Active pill: rendered strictly on the
+    // single monitor owning `tip` so multi-monitor boundaries never duplicate UI.
+    if !owns_tip {
+        return None;
+    }
     if let Some(b) = &model.bubble {
         render_speech_bubble(canvas, b, center, screen_size, time, scheme, a11y);
     }
 
-    // 6. Active pill (ConfirmPill replaces LabelPill).
     let layout = model.pill_layout_with(screen_global, measure_text);
     if let Some(global_layout) = layout {
         let local_layout = offset_pill_layout(global_layout, -origin.x, -origin.y);

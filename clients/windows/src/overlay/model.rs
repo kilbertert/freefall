@@ -371,8 +371,22 @@ impl OwnWindows {
     }
 }
 
-/// Win32 `SetWindowDisplayAffinity` policy: exclude overlay from capture
-/// (`WDA_EXCLUDEFROMCAPTURE`) unless `drawings_visible && !private_mode`.
+/// Overlay window layer role governing `SetWindowDisplayAffinity` policy (§3.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayLayerKind {
+    /// Companion overlay (Buddy / Bubble / Confirm): excluded from capture
+    /// (`WDA_EXCLUDEFROMCAPTURE`) by default even when drawings are visible;
+    /// switches to `WDA_NONE` only when Settings > Privacy > "Let the model see Freefall"
+    /// (`visible_to_capture`) is enabled.
+    #[default]
+    Companion,
+    /// Drawing overlay: visible to capture (`WDA_NONE`) only when
+    /// `drawings_visible && !private_mode`; otherwise `WDA_EXCLUDEFROMCAPTURE`.
+    Drawing,
+}
+
+/// Win32 `SetWindowDisplayAffinity` policy for the drawing layer: exclude from
+/// capture (`WDA_EXCLUDEFROMCAPTURE`) unless `drawings_visible && !private_mode`.
 pub const fn should_exclude_from_capture(drawings_visible: bool, private_mode: bool) -> bool {
     !(drawings_visible && !private_mode)
 }
@@ -381,6 +395,19 @@ pub const fn should_exclude_from_capture(drawings_visible: bool, private_mode: b
 /// unless Settings > Privacy > "Let the model see Freefall" is explicitly on.
 pub const fn should_exclude_companion(visible_to_capture: bool) -> bool {
     !visible_to_capture
+}
+
+/// Unified capture exclusion decision for a window's [`OverlayLayerKind`].
+pub const fn exclude_from_capture_for_layer(
+    layer: OverlayLayerKind,
+    visible_to_capture: bool,
+    drawings_visible: bool,
+    private_mode: bool,
+) -> bool {
+    match layer {
+        OverlayLayerKind::Companion => should_exclude_companion(visible_to_capture),
+        OverlayLayerKind::Drawing => should_exclude_from_capture(drawings_visible, private_mode),
+    }
 }
 
 // ---------------------------------------------------------------------------

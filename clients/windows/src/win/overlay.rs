@@ -4,17 +4,24 @@
 //! (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`)
 //! updated at 60 Hz via `UpdateLayeredWindow` with premultiplied BGRA pixels.
 //!
-//! Security & privacy invariants:
+//! Security, privacy & Win32 invariants:
 //! - Click-through everywhere except over an active confirmation or label pill;
 //!   `WS_EX_TRANSPARENT` and `WM_NCHITTEST` toggle dynamically and stay in sync
-//!   with [`crate::overlay::OwnWindows`].
+//!   with [`crate::overlay::OwnWindows`] (in physical virtual-screen pixels on
+//!   mixed-DPI layouts via [`crate::overlay::DisplayLayout`]).
 //! - Any keyboard or mouse message carrying [`crate::overlay::EVENT_TAG`]
-//!   (`0x05C7_D1FE`) is dropped in `WndProc`; approvals also enforce
-//!   [`crate::overlay::InjectedInput`] (`posting + 0.3 s`) and
-//!   [`crate::overlay::APPROVE_SETTLE_SECS`] (`0.5 s`), and `Return` never
-//!   approves a confirmation pill.
-//! - Calls `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` unless
-//!   `drawings_visible && !private_mode`.
+//!   (`0x05C7_D1FE`) is dropped in `WndProc` and in the confirmation `Esc`
+//!   low-level hook; approvals also enforce [`crate::overlay::InjectedInput`]
+//!   (`posting + 0.3 s`) and [`crate::overlay::APPROVE_SETTLE_SECS`] (`0.5 s`),
+//!   and `Return` never approves a confirmation pill.
+//! - Companion overlay windows default to `WDA_EXCLUDEFROMCAPTURE`
+//!   (`visible_to_capture = false`) even when drawings are visible in full-screen
+//!   mode, switching to `WDA_NONE` only when `"Let the model see Freefall"` is
+//!   enabled (`OverlayLayerKind::Companion`); drawing-layer windows follow
+//!   `drawings_visible && !private_mode` (`OverlayLayerKind::Drawing`).
+//! - No `RefCell` borrow is ever held across a Win32 call that may re-enter
+//!   `overlay_wndproc` (`SetWindowPos`, `UpdateLayeredWindow`, `ShowWindow`,
+//!   `DestroyWindow`, `CreateWindowExW`, `SetTimer`, `KillTimer`).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -37,22 +44,26 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
-    GetMessageExtraInfo, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    KillTimer, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA,
+    GetCursorPos, GetMessageExtraInfo, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HC_ACTION, HHOOK, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UnhookWindowsHookEx, UpdateLayeredWindow,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WH_KEYBOARD_LL, WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::hooks::{self, Pumped};
+use crate::overlay::flight::{DisplayLayout, DisplayMonitor, PhysicalMonitor};
 use crate::overlay::model::{
-    BuddyModel, ConfirmSource, InjectedInput, OverlayInputKind, OwnWindows, PillHit, PillLayout, drops_injected,
-    live_injected_reason, monotonic_now, should_exclude_from_capture,
+    BuddyModel, ConfirmKeyOutcome, ConfirmSource, InjectedInput, OverlayInputKind, OverlayLayerKind, OwnWindows,
+    PillHit, PillLayout, drops_injected, exclude_from_capture_for_layer, live_injected_reason, monotonic_now,
+    should_exclude_from_capture,
 };
 use crate::overlay::render::{Canvas, measure_text, render_overlay_frame};
 use crate::overlay::theme::{AccessibilitySettings, ColorScheme};
@@ -64,7 +75,9 @@ const FRAME_INTERVAL_MS: u32 = 16; // ~60 Hz
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_REFRESH_AFFINITY: u32 = WM_APP + 1;
 const WM_APP_HIDE: u32 = WM_APP + 2;
-const WM_APP_SHUTDOWN: u32 = WM_APP + 3;
+const WM_APP_SHOW: u32 = WM_APP + 3;
+const WM_APP_REBUILD: u32 = WM_APP + 4;
+const WM_APP_SHUTDOWN: u32 = WM_APP + 5;
 
 const BASE_EX_STYLE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
@@ -149,44 +162,34 @@ pub fn read_accessibility() -> AccessibilitySettings {
     env
 }
 
-/// Apply `SetWindowDisplayAffinity` to `hwnd`: uses `WDA_EXCLUDEFROMCAPTURE`
-/// unless `drawings_visible && !private_mode`.
+/// Apply `SetWindowDisplayAffinity` to `hwnd` for the drawing layer: uses
+/// `WDA_EXCLUDEFROMCAPTURE` unless `drawings_visible && !private_mode`.
 pub fn apply_capture_affinity(hwnd: HWND, drawings_visible: bool, private_mode: bool) -> Result<(), String> {
-    let affinity: WINDOW_DISPLAY_AFFINITY = if should_exclude_from_capture(drawings_visible, private_mode) {
-        WDA_EXCLUDEFROMCAPTURE
-    } else {
-        WDA_NONE
-    };
+    apply_capture_affinity_raw(hwnd, should_exclude_from_capture(drawings_visible, private_mode))
+}
+
+/// Apply `SetWindowDisplayAffinity` honoring [`OverlayConfig::layer`]:
+/// - `Companion` (default): `WDA_EXCLUDEFROMCAPTURE` unless `visible_to_capture` is true.
+/// - `Drawing`: `WDA_EXCLUDEFROMCAPTURE` unless `drawings_visible && !private_mode`.
+pub fn apply_capture_affinity_for_config(hwnd: HWND, cfg: OverlayConfig) -> Result<(), String> {
+    let exclude = exclude_from_capture_for_layer(
+        cfg.layer,
+        cfg.visible_to_capture,
+        cfg.drawings_visible,
+        cfg.private_mode,
+    );
+    apply_capture_affinity_raw(hwnd, exclude)
+}
+
+fn apply_capture_affinity_raw(hwnd: HWND, exclude: bool) -> Result<(), String> {
+    let affinity: WINDOW_DISPLAY_AFFINITY = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
     // SAFETY: `hwnd` is our own top-level layered overlay window.
     unsafe { SetWindowDisplayAffinity(hwnd, affinity) }.map_err(|e| format!("overlay: display affinity: {e}"))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct MonitorRect {
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-    scale: f64,
-}
-
-impl MonitorRect {
-    fn logical_origin(self) -> Point {
-        Point::new(self.left as f64 / self.scale, self.top as f64 / self.scale)
-    }
-
-    fn contains_physical(self, px: i32, py: i32) -> bool {
-        px >= self.left && px < self.left + self.width as i32 && py >= self.top && py < self.top + self.height as i32
-    }
-
-    fn physical_to_dip(self, px: i32, py: i32) -> Point {
-        Point::new(px as f64 / self.scale, py as f64 / self.scale)
-    }
-}
-
 unsafe extern "system" fn enum_monitor_cb(monitor: HMONITOR, _hdc: HDC, _rect: *mut RECT, lparam: LPARAM) -> BOOL {
-    // SAFETY: `lparam` points to a `Vec<MonitorRect>` alive during `EnumDisplayMonitors`.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<MonitorRect>) };
+    // SAFETY: `lparam` points to a `Vec<PhysicalMonitor>` alive during `EnumDisplayMonitors`.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<PhysicalMonitor>) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -204,7 +207,7 @@ unsafe extern "system" fn enum_monitor_cb(monitor: HMONITOR, _hdc: HDC, _rect: *
             };
         let w = (info.rcMonitor.right - info.rcMonitor.left).max(1) as u32;
         let h = (info.rcMonitor.bottom - info.rcMonitor.top).max(1) as u32;
-        out.push(MonitorRect {
+        out.push(PhysicalMonitor {
             left: info.rcMonitor.left,
             top: info.rcMonitor.top,
             width: w,
@@ -215,34 +218,70 @@ unsafe extern "system" fn enum_monitor_cb(monitor: HMONITOR, _hdc: HDC, _rect: *
     BOOL(1)
 }
 
-fn enumerate_monitors() -> Vec<MonitorRect> {
-    let mut monitors: Vec<MonitorRect> = Vec::new();
-    // SAFETY: callback appends into `monitors`, which outlives the call.
-    let _ = unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(enum_monitor_cb),
-            LPARAM(&mut monitors as *mut _ as isize),
-        )
-    };
-    if !monitors.is_empty() {
-        return monitors;
+fn enumerate_display_layout() -> DisplayLayout {
+    let mut raw: Vec<PhysicalMonitor> = Vec::new();
+    // SAFETY: callback appends into `raw`, which outlives the call.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(enum_monitor_cb), LPARAM(&mut raw as *mut _ as isize)) };
+    if raw.is_empty() {
+        // SAFETY: plain system metrics fallback.
+        let (w, h) = unsafe {
+            (
+                GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
+                GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
+            )
+        };
+        raw.push(PhysicalMonitor {
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+            scale: 1.0,
+        });
     }
-    // SAFETY: plain system metrics fallback.
-    let (w, h) = unsafe {
-        (
-            GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
-            GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
-        )
-    };
-    vec![MonitorRect {
-        left: 0,
-        top: 0,
-        width: w,
-        height: h,
-        scale: 1.0,
-    }]
+    DisplayLayout::from_physical(&raw)
+}
+
+// ---------------------------------------------------------------------------
+// Non-activating Esc cancel hook (WH_KEYBOARD_LL, active only while Confirm is up)
+// ---------------------------------------------------------------------------
+
+struct EscHookContext {
+    model: Arc<Mutex<BuddyModel>>,
+    layout: Arc<Mutex<DisplayLayout>>,
+}
+
+thread_local! {
+    static ESC_HOOK_CTX: RefCell<Option<EscHookContext>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn confirm_esc_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
+        // SAFETY: for HC_ACTION on WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT.
+        let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let vk = k.vkCode;
+        let extra = k.dwExtraInfo;
+        ESC_HOOK_CTX.with(|cell| {
+            let Ok(guard) = cell.try_borrow() else {
+                return;
+            };
+            let Some(ctx) = guard.as_ref() else {
+                return;
+            };
+            let mut pt = POINT::default();
+            // SAFETY: plain cursor position read.
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let pointer = ctx
+                .layout
+                .try_lock()
+                .map(|l| l.physical_to_logical(pt.x as f64, pt.y as f64))
+                .unwrap_or(Point::ZERO);
+            if let Ok(mut model) = ctx.model.try_lock() {
+                let _ = model.handle_confirm_key(vk, extra, monotonic_now(), pointer);
+            }
+        });
+    }
+    // SAFETY: always pass the event on so Esc-twice KillSwitch & user apps keep receiving keys.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// Top-down 32-bit premultiplied BGRA DIB surface for zero-copy `UpdateLayeredWindow`.
@@ -322,14 +361,20 @@ impl Drop for LayeredSurface {
 /// Shared runtime configuration toggled from the session / UI thread.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OverlayConfig {
+    /// Overlay layer role (`Companion` by default; `Drawing` for annotation overlay).
+    pub layer: OverlayLayerKind,
+    /// Settings > Privacy > "Let the model see Freefall" (default `false` -> excluded).
+    pub visible_to_capture: bool,
+    /// Settings > Drawings > "Let the model see its drawings".
     pub drawings_visible: bool,
+    /// Private mode (`capture == "window"`).
     pub private_mode: bool,
     pub scheme_override: Option<ColorScheme>,
 }
 
 struct MonitorWindow {
     hwnd: HWND,
-    monitor: MonitorRect,
+    monitor: DisplayMonitor,
     surface: LayeredSurface,
     canvas: Canvas,
     transparent: bool,
@@ -337,75 +382,26 @@ struct MonitorWindow {
     tracking_mouse_leave: bool,
 }
 
-impl MonitorWindow {
-    fn set_transparent(&mut self, transparent: bool) {
-        if self.transparent == transparent {
-            return;
-        }
-        self.transparent = transparent;
-        // SAFETY: toggling WS_EX_TRANSPARENT on our own layered window.
-        unsafe {
-            let cur = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            let next = if transparent {
-                cur | (WS_EX_TRANSPARENT.0 as isize)
-            } else {
-                cur & !(WS_EX_TRANSPARENT.0 as isize)
-            };
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-            );
-        }
-        OwnWindows::shared().set_click_through(self.hwnd.0 as isize, transparent);
-    }
-
-    fn present(&mut self) {
-        self.canvas.write_premul_bgra_into(self.surface.pixels_mut());
-        let dst = POINT {
-            x: self.monitor.left,
-            y: self.monitor.top,
-        };
-        let sz = SIZE {
-            cx: self.surface.width as i32,
-            cy: self.surface.height as i32,
-        };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        // SAFETY: `self.surface.dc` holds a 32-bit premultiplied BGRA DIB sized `sz`.
-        unsafe {
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                None,
-                Some(&dst),
-                Some(&sz),
-                Some(self.surface.dc),
-                Some(&src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-        }
-    }
+/// Deferred Win32 presentation command executed strictly AFTER dropping `HostState` borrows.
+struct PresentCommand {
+    hwnd: HWND,
+    dst: POINT,
+    size: SIZE,
+    dc: HDC,
+    toggle_transparent: Option<bool>,
 }
 
 struct HostState {
     instance: HINSTANCE,
     model: Arc<Mutex<BuddyModel>>,
     config: Arc<Mutex<OverlayConfig>>,
+    layout: Arc<Mutex<DisplayLayout>>,
     primary_hwnd: Arc<AtomicIsize>,
     on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
     windows: Vec<MonitorWindow>,
+    esc_hook: Option<HHOOK>,
+    hidden: bool,
+    rebuild_pending: bool,
     shutting_down: bool,
 }
 
@@ -418,38 +414,149 @@ impl HostState {
             .unwrap_or_else(read_color_scheme)
     }
 
-    fn cursor_dip(&self) -> Point {
+    fn current_config(&self) -> OverlayConfig {
+        self.config.lock().map(|c| *c).unwrap_or_default()
+    }
+
+    fn cursor_logical(&self) -> Point {
         let mut pt = POINT::default();
         // SAFETY: plain cursor query.
         let _ = unsafe { GetCursorPos(&mut pt) };
-        let monitor = self
-            .windows
-            .iter()
-            .find(|w| w.monitor.contains_physical(pt.x, pt.y))
-            .or_else(|| self.windows.first())
-            .map(|w| w.monitor);
-        match monitor {
-            Some(m) => m.physical_to_dip(pt.x, pt.y),
-            None => Point::new(pt.x as f64, pt.y as f64),
-        }
+        self.layout
+            .lock()
+            .map(|l| l.physical_to_logical(pt.x as f64, pt.y as f64))
+            .unwrap_or(Point::new(pt.x as f64, pt.y as f64))
     }
 
-    fn tick(&mut self) {
-        let now = monotonic_now();
-        let a11y = read_accessibility();
-        let scheme = self.current_scheme();
-        let pointer = self.cursor_dip();
+    fn find_window_mut(&mut self, hwnd: HWND) -> Option<&mut MonitorWindow> {
+        self.windows.iter_mut().find(|w| w.hwnd == hwnd)
+    }
+
+    fn find_window(&self, hwnd: HWND) -> Option<&MonitorWindow> {
+        self.windows.iter().find(|w| w.hwnd == hwnd)
+    }
+}
+
+/// Apply `WS_EX_TRANSPARENT` toggle outside any `RefCell` borrow (safe against
+/// synchronous `WM_WINDOWPOSCHANGED`/`WM_NCHITTEST` re-entry).
+fn apply_transparent_style(hwnd: HWND, transparent: bool) {
+    // SAFETY: toggling WS_EX_TRANSPARENT on our own layered window with no RefCell borrowed.
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = if transparent {
+            cur | (WS_EX_TRANSPARENT.0 as isize)
+        } else {
+            cur & !(WS_EX_TRANSPARENT.0 as isize)
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+    }
+    OwnWindows::shared().set_click_through(hwnd.0 as isize, transparent);
+}
+
+fn present_layered(cmd: &PresentCommand) {
+    let src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    // SAFETY: `cmd.dc` holds a 32-bit premultiplied BGRA DIB sized `cmd.size`;
+    // `windows` is never destroyed synchronously while this frame step runs.
+    unsafe {
+        let _ = UpdateLayeredWindow(
+            cmd.hwnd,
+            None,
+            Some(&cmd.dst),
+            Some(&cmd.size),
+            Some(cmd.dc),
+            Some(&src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+    }
+}
+
+/// Synchronize the lightweight `WH_KEYBOARD_LL` Esc cancel hook so it is
+/// installed ONLY while a confirmation pill is visible and never leaks.
+fn sync_confirm_esc_hook(host: &Rc<RefCell<HostState>>, need_hook: bool) {
+    let action: Option<(bool, HINSTANCE, Option<HHOOK>)> = {
+        let Ok(h) = host.try_borrow() else {
+            return;
+        };
+        match (need_hook, h.esc_hook) {
+            (true, None) => Some((true, h.instance, None)),
+            (false, Some(existing)) => Some((false, h.instance, Some(existing))),
+            _ => None,
+        }
+    };
+    let Some((install, instance, existing)) = action else {
+        return;
+    };
+    if install {
+        // SAFETY: hook runs on this UI thread's message loop and is unhooked on confirm end / hide / shutdown.
+        if let Ok(hook) = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(confirm_esc_hook_proc), Some(instance), 0) }
+            && let Ok(mut h) = host.try_borrow_mut()
+        {
+            if h.hidden || h.shutting_down {
+                drop(h);
+                // SAFETY: unhook immediately if hidden/shutting down raced.
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            } else {
+                h.esc_hook = Some(hook);
+            }
+        }
+    } else if let Some(hook) = existing {
+        if let Ok(mut h) = host.try_borrow_mut() {
+            h.esc_hook = None;
+        }
+        // SAFETY: unhook our own previously installed hook handle once.
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+}
+
+/// Execute one 60 Hz frame step without holding any `RefCell` borrow across Win32 dispatch calls.
+fn run_tick(host: &Rc<RefCell<HostState>>) {
+    let now = monotonic_now();
+    let a11y = read_accessibility();
+
+    // Phase 1: borrow `HostState`, step model, render every monitor's DIB, and collect Win32 commands.
+    let (commands, need_esc_hook) = {
+        let Ok(mut h) = host.try_borrow_mut() else {
+            return;
+        };
+        if h.hidden || h.shutting_down {
+            return;
+        }
+        let scheme = h.current_scheme();
+        let pointer = h.cursor_logical();
 
         let mut active_pill: Option<PillLayout> = None;
+        let has_confirm;
+        let model_arc = Arc::clone(&h.model);
         {
-            let Ok(mut model) = self.model.lock() else {
+            let Ok(mut model) = model_arc.lock() else {
                 return;
             };
             model.reduce_motion = a11y.reduce_motion;
             model.advance(pointer, now);
-            for w in &mut self.windows {
+            for w in &mut h.windows {
                 w.canvas.clear();
-                let layout = render_overlay_frame(&mut w.canvas, &model, w.monitor.logical_origin(), scheme, a11y);
+                let layout = render_overlay_frame(&mut w.canvas, &model, w.monitor.logical.origin(), scheme, a11y);
                 w.last_pill_layout = layout;
                 if layout.is_some() {
                     active_pill = layout;
@@ -462,76 +569,79 @@ impl HostState {
                 Some(PillLayout::Confirm { frame, .. }) if frame.inset_by(-2.0, -2.0).contains(pointer)
             );
             model.hover_confirm(over_confirm, now);
+            has_confirm = model.confirm.is_some();
         }
 
-        let pill_rect = active_pill.map(PillLayout::frame);
-        OwnWindows::shared().set_pill_rect(pill_rect);
+        // Publish pill hit rect in physical virtual-screen pixels for Win32 click-stack parity.
+        let physical_pill = active_pill.map(|l| {
+            h.layout
+                .lock()
+                .map(|dl| dl.logical_rect_to_physical(l.frame()))
+                .unwrap_or_else(|_| l.frame())
+        });
+        OwnWindows::shared().set_pill_rect(physical_pill);
 
-        for w in &mut self.windows {
+        let mut cmds = Vec::with_capacity(h.windows.len());
+        for w in &mut h.windows {
             let over_here = w
                 .last_pill_layout
                 .is_some_and(|l| l.frame().inset_by(-2.0, -2.0).contains(pointer));
-            w.set_transparent(!over_here);
-            w.present();
+            let want_transparent = !over_here;
+            let toggle = (w.transparent != want_transparent).then_some(want_transparent);
+            w.transparent = want_transparent;
+            w.canvas.write_premul_bgra_into(w.surface.pixels_mut());
+            cmds.push(PresentCommand {
+                hwnd: w.hwnd,
+                dst: POINT {
+                    x: w.monitor.physical.left,
+                    y: w.monitor.physical.top,
+                },
+                size: SIZE {
+                    cx: w.surface.width as i32,
+                    cy: w.surface.height as i32,
+                },
+                dc: w.surface.dc,
+                toggle_transparent: toggle,
+            });
         }
-    }
+        (cmds, has_confirm)
+    };
+    // `RefMut<HostState>` is now DROPPED before any Win32 call that may dispatch messages.
 
-    fn refresh_affinity(&self) {
-        let (drawings_visible, private_mode) = self
-            .config
-            .lock()
-            .map(|c| (c.drawings_visible, c.private_mode))
-            .unwrap_or((false, true));
-        for w in &self.windows {
-            let _ = apply_capture_affinity(w.hwnd, drawings_visible, private_mode);
+    sync_confirm_esc_hook(host, need_esc_hook);
+
+    for cmd in &commands {
+        if let Some(transparent) = cmd.toggle_transparent {
+            apply_transparent_style(cmd.hwnd, transparent);
         }
-    }
-
-    fn hide_all(&self) {
-        for w in &self.windows {
-            // SAFETY: hides our own overlay window.
-            unsafe {
-                let _ = ShowWindow(w.hwnd, SW_HIDE);
-            }
-        }
-        OwnWindows::shared().set_pill_rect(None);
-    }
-
-    fn find_window_mut(&mut self, hwnd: HWND) -> Option<&mut MonitorWindow> {
-        self.windows.iter_mut().find(|w| w.hwnd == hwnd)
-    }
-
-    fn find_window(&self, hwnd: HWND) -> Option<&MonitorWindow> {
-        self.windows.iter().find(|w| w.hwnd == hwnd)
+        present_layered(cmd);
     }
 }
 
 fn create_monitor_windows(host: &Rc<RefCell<HostState>>) -> Result<HWND, String> {
-    let monitors = enumerate_monitors();
-    let (instance, drawings_visible, private_mode) = {
+    let display_layout = enumerate_display_layout();
+    let (instance, cfg, hidden) = {
         let h = host.borrow();
-        let (dv, pm) = h
-            .config
-            .lock()
-            .map(|c| (c.drawings_visible, c.private_mode))
-            .unwrap_or((false, true));
-        (h.instance, dv, pm)
+        if let Ok(mut l) = h.layout.lock() {
+            *l = display_layout.clone();
+        }
+        (h.instance, h.current_config(), h.hidden)
     };
 
-    let mut created = Vec::with_capacity(monitors.len());
-    for m in monitors {
-        let surface = LayeredSurface::new(m.width, m.height)?;
-        // SAFETY: borderless non-activating layered popup window on this UI thread.
+    let mut created = Vec::with_capacity(display_layout.monitors.len());
+    for m in display_layout.monitors {
+        let surface = LayeredSurface::new(m.physical.width, m.physical.height)?;
+        // SAFETY: borderless non-activating layered popup window on this UI thread; no RefCell borrowed.
         let hwnd = unsafe {
             CreateWindowExW(
                 BASE_EX_STYLE,
                 OVERLAY_CLASS,
                 w!("Freefall Overlay"),
                 WS_POPUP,
-                m.left,
-                m.top,
-                m.width as i32,
-                m.height as i32,
+                m.physical.left,
+                m.physical.top,
+                m.physical.width as i32,
+                m.physical.height as i32,
                 None,
                 None,
                 Some(instance),
@@ -540,13 +650,12 @@ fn create_monitor_windows(host: &Rc<RefCell<HostState>>) -> Result<HWND, String>
         }
         .map_err(|e| format!("overlay: CreateWindowExW: {e}"))?;
 
-        let _ = apply_capture_affinity(hwnd, drawings_visible, private_mode);
-        // Attach a cloned Rc pointer; decremented on WM_DESTROY.
+        let _ = apply_capture_affinity_for_config(hwnd, cfg);
+        // Attach a cloned Rc pointer; decremented once on WM_DESTROY.
         let raw_rc = Rc::into_raw(Rc::clone(host)) as isize;
         // SAFETY: GWLP_USERDATA owns this Rc clone until WM_DESTROY.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_rc);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         OwnWindows::shared().set_click_through(hwnd.0 as isize, true);
 
@@ -554,7 +663,7 @@ fn create_monitor_windows(host: &Rc<RefCell<HostState>>) -> Result<HWND, String>
             hwnd,
             monitor: m,
             surface,
-            canvas: Canvas::with_physical_size(m.width, m.height, m.scale),
+            canvas: Canvas::with_physical_size(m.physical.width, m.physical.height, m.physical.scale),
             transparent: true,
             last_pill_layout: None,
             tracking_mouse_leave: false,
@@ -562,38 +671,111 @@ fn create_monitor_windows(host: &Rc<RefCell<HostState>>) -> Result<HWND, String>
     }
 
     let primary = created[0].hwnd;
+    let hwnds: Vec<HWND> = created.iter().map(|w| w.hwnd).collect();
     {
         let mut h = host.borrow_mut();
         h.primary_hwnd.store(primary.0 as isize, Ordering::SeqCst);
         h.windows = created;
     }
-    // SAFETY: 60 Hz timer on the primary overlay window drives all monitors in lockstep.
-    unsafe {
-        SetTimer(Some(primary), TIMER_ID, FRAME_INTERVAL_MS, None);
+    // All RefCell borrows are dropped before ShowWindow / SetTimer.
+    if !hidden {
+        for h in hwnds {
+            // SAFETY: shows our own non-activating overlay window.
+            unsafe {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+        }
+        // SAFETY: 60 Hz timer on the primary overlay window drives all monitors in lockstep.
+        unsafe {
+            SetTimer(Some(primary), TIMER_ID, FRAME_INTERVAL_MS, None);
+        }
     }
     Ok(primary)
 }
 
 fn destroy_all_windows(host: &Rc<RefCell<HostState>>) {
-    let hwnds: Vec<HWND> = {
+    sync_confirm_esc_hook(host, false);
+    // Drain windows & drop borrow BEFORE calling KillTimer / DestroyWindow so
+    // synchronous WM_DESTROY never sees an active RefCell borrow.
+    let drained: Vec<MonitorWindow> = {
         let mut h = host.borrow_mut();
         h.primary_hwnd.store(0, Ordering::SeqCst);
-        h.windows.drain(..).map(|w| w.hwnd).collect()
+        std::mem::take(&mut h.windows)
     };
-    if let Some(&first) = hwnds.first() {
+    if let Some(first) = drained.first() {
         // SAFETY: kills our 60 Hz timer.
         unsafe {
-            let _ = KillTimer(Some(first), TIMER_ID);
+            let _ = KillTimer(Some(first.hwnd), TIMER_ID);
         }
     }
-    for h in hwnds {
-        OwnWindows::shared().set_click_through(h.0 as isize, false);
+    for w in drained {
+        OwnWindows::shared().set_click_through(w.hwnd.0 as isize, false);
         // SAFETY: destroys our own overlay window; WM_DESTROY drops its Rc clone.
         unsafe {
-            let _ = DestroyWindow(h);
+            let _ = DestroyWindow(w.hwnd);
+        }
+        // `w.surface` drops after DestroyWindow.
+    }
+    OwnWindows::shared().set_pill_rect(None);
+}
+
+fn hide_all_windows(host: &Rc<RefCell<HostState>>) {
+    sync_confirm_esc_hook(host, false);
+    let (primary, hwnds): (Option<HWND>, Vec<HWND>) = {
+        let Ok(mut h) = host.try_borrow_mut() else {
+            return;
+        };
+        h.hidden = true;
+        for w in &mut h.windows {
+            w.last_pill_layout = None;
+        }
+        let primary = h.windows.first().map(|w| w.hwnd);
+        let hwnds = h.windows.iter().map(|w| w.hwnd).collect();
+        (primary, hwnds)
+    };
+    // Borrow dropped before KillTimer / ShowWindow.
+    if let Some(p) = primary {
+        // SAFETY: stops 60 Hz ticks so hidden windows never re-publish phantom pill rects.
+        unsafe {
+            let _ = KillTimer(Some(p), TIMER_ID);
         }
     }
     OwnWindows::shared().set_pill_rect(None);
+    for h in hwnds {
+        // SAFETY: hides our own overlay window.
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+fn show_all_windows(host: &Rc<RefCell<HostState>>) {
+    let (primary, hwnds): (Option<HWND>, Vec<HWND>) = {
+        let Ok(mut h) = host.try_borrow_mut() else {
+            return;
+        };
+        if h.shutting_down {
+            return;
+        }
+        h.hidden = false;
+        let primary = h.windows.first().map(|w| w.hwnd);
+        let hwnds = h.windows.iter().map(|w| w.hwnd).collect();
+        (primary, hwnds)
+    };
+    // Borrow dropped before ShowWindow / SetTimer.
+    for h in hwnds {
+        // SAFETY: restores our own non-activating overlay window.
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+    }
+    if let Some(p) = primary {
+        // SAFETY: restarts 60 Hz frame ticks.
+        unsafe {
+            SetTimer(Some(p), TIMER_ID, FRAME_INTERVAL_MS, None);
+        }
+    }
+    run_tick(host);
 }
 
 unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -621,41 +803,75 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER if wparam.0 == TIMER_ID => {
-            host.borrow_mut().tick();
+            run_tick(&host);
             LRESULT(0)
         }
         WM_APP_REFRESH_AFFINITY => {
-            host.borrow().refresh_affinity();
+            let (cfg, hwnds): (OverlayConfig, Vec<HWND>) = match host.try_borrow() {
+                Ok(h) => (h.current_config(), h.windows.iter().map(|w| w.hwnd).collect()),
+                Err(_) => return LRESULT(0),
+            };
+            for h in hwnds {
+                let _ = apply_capture_affinity_for_config(h, cfg);
+            }
             LRESULT(0)
         }
         WM_APP_HIDE => {
-            host.borrow().hide_all();
+            hide_all_windows(&host);
             LRESULT(0)
         }
-        WM_APP_SHUTDOWN => {
-            host.borrow_mut().shutting_down = true;
-            destroy_all_windows(&host);
-            // SAFETY: ends the overlay UI thread loop cleanly after every window is destroyed.
-            unsafe { PostQuitMessage(0) };
+        WM_APP_SHOW => {
+            show_all_windows(&host);
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            if !host.borrow().shutting_down {
+            // Defer rebuild asynchronously so synchronous WM_DPICHANGED inside SetWindowPos never re-enters destroy.
+            let post_target = match host.try_borrow_mut() {
+                Ok(mut h) if !h.shutting_down && !h.rebuild_pending => {
+                    h.rebuild_pending = true;
+                    h.windows.first().map(|w| w.hwnd).unwrap_or(hwnd)
+                }
+                _ => return LRESULT(0),
+            };
+            // SAFETY: posts deferred rebuild to our own overlay window.
+            unsafe {
+                let _ = PostMessageW(Some(post_target), WM_APP_REBUILD, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_APP_REBUILD => {
+            let should_rebuild = match host.try_borrow_mut() {
+                Ok(mut h) => {
+                    h.rebuild_pending = false;
+                    !h.shutting_down
+                }
+                Err(_) => false,
+            };
+            if should_rebuild {
                 destroy_all_windows(&host);
                 let _ = create_monitor_windows(&host);
             }
             LRESULT(0)
         }
+        WM_APP_SHUTDOWN | WM_CLOSE => {
+            if let Ok(mut h) = host.try_borrow_mut() {
+                h.shutting_down = true;
+            }
+            destroy_all_windows(&host);
+            // SAFETY: ends the overlay UI thread loop cleanly after every window is destroyed.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
         WM_NCHITTEST => {
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let interactive = {
-                let h = host.borrow();
-                h.find_window(hwnd).is_some_and(|w| {
-                    let pt = w.monitor.physical_to_dip(sx, sy);
+            let interactive = match host.try_borrow() {
+                Ok(h) if !h.hidden => h.find_window(hwnd).is_some_and(|w| {
+                    let pt = w.monitor.physical_to_logical(sx as f64, sy as f64);
                     w.last_pill_layout
                         .is_some_and(|l| l.frame().inset_by(-2.0, -2.0).contains(pt))
-                })
+                }),
+                _ => false,
             } && !InjectedInput::shared().is_posting();
             LRESULT(if interactive {
                 HTCLIENT as isize
@@ -666,40 +882,58 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_MOUSEMOVE => {
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let over_confirm = {
-                let mut h = host.borrow_mut();
-                if let Some(w) = h.find_window_mut(hwnd) {
-                    if !w.tracking_mouse_leave {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        // SAFETY: valid TRACKMOUSEEVENT struct for our own window.
-                        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                            w.tracking_mouse_leave = true;
-                        }
-                    }
-                    let pt = w.monitor.physical_to_dip(w.monitor.left + cx, w.monitor.top + cy);
-                    matches!(
-                        w.last_pill_layout,
-                        Some(PillLayout::Confirm { frame, .. }) if frame.inset_by(-2.0, -2.0).contains(pt)
-                    )
-                } else {
-                    false
+            let (need_track, over_confirm, model) = match host.try_borrow_mut() {
+                Ok(mut h) => {
+                    let model = Arc::clone(&h.model);
+                    let (need_track, over_confirm) = if let Some(w) = h.find_window_mut(hwnd) {
+                        let need_track = !w.tracking_mouse_leave;
+                        let pt = w.monitor.physical_to_logical(
+                            (w.monitor.physical.left + cx) as f64,
+                            (w.monitor.physical.top + cy) as f64,
+                        );
+                        let over = matches!(
+                            w.last_pill_layout,
+                            Some(PillLayout::Confirm { frame, .. }) if frame.inset_by(-2.0, -2.0).contains(pt)
+                        );
+                        (need_track, over)
+                    } else {
+                        (false, false)
+                    };
+                    (need_track, over_confirm, model)
                 }
+                Err(_) => return LRESULT(0),
             };
-            if let Ok(mut m) = host.borrow().model.lock() {
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: valid TRACKMOUSEEVENT struct; no RefCell borrowed.
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok()
+                    && let Ok(mut h) = host.try_borrow_mut()
+                    && let Some(w) = h.find_window_mut(hwnd)
+                {
+                    w.tracking_mouse_leave = true;
+                }
+            }
+            if let Ok(mut m) = model.lock() {
                 m.hover_confirm(over_confirm, monotonic_now());
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            if let Some(w) = host.borrow_mut().find_window_mut(hwnd) {
-                w.tracking_mouse_leave = false;
-            }
-            if let Ok(mut m) = host.borrow().model.lock() {
+            let model = match host.try_borrow_mut() {
+                Ok(mut h) => {
+                    if let Some(w) = h.find_window_mut(hwnd) {
+                        w.tracking_mouse_leave = false;
+                    }
+                    Arc::clone(&h.model)
+                }
+                Err(_) => return LRESULT(0),
+            };
+            if let Ok(mut m) = model.lock() {
                 m.hover_confirm(false, monotonic_now());
             }
             LRESULT(0)
@@ -708,17 +942,22 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let now = monotonic_now();
-            let (pt, hit, model, on_stop) = {
-                let h = host.borrow();
-                let (pt, hit) = match h.find_window(hwnd) {
-                    Some(w) => {
-                        let pt = w.monitor.physical_to_dip(w.monitor.left + cx, w.monitor.top + cy);
-                        let hit = w.last_pill_layout.and_then(|l| BuddyModel::hit_test_pill(l, pt));
-                        (pt, hit)
-                    }
-                    None => (Point::ZERO, None),
-                };
-                (pt, hit, Arc::clone(&h.model), h.on_stop.clone())
+            let (pt, hit, model, on_stop) = match host.try_borrow() {
+                Ok(h) => {
+                    let (pt, hit) = match h.find_window(hwnd) {
+                        Some(w) => {
+                            let pt = w.monitor.physical_to_logical(
+                                (w.monitor.physical.left + cx) as f64,
+                                (w.monitor.physical.top + cy) as f64,
+                            );
+                            let hit = w.last_pill_layout.and_then(|l| BuddyModel::hit_test_pill(l, pt));
+                            (pt, hit)
+                        }
+                        None => (Point::ZERO, None),
+                    };
+                    (pt, hit, Arc::clone(&h.model), h.on_stop.clone())
+                }
+                Err(_) => return LRESULT(0),
             };
             match hit {
                 Some(PillHit::ConfirmCancel) => {
@@ -743,20 +982,13 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_KEYDOWN => {
             let now = monotonic_now();
-            let (pt, model) = {
-                let h = host.borrow();
-                (h.cursor_dip(), Arc::clone(&h.model))
+            let (pt, model) = match host.try_borrow() {
+                Ok(h) => (h.cursor_logical(), Arc::clone(&h.model)),
+                Err(_) => return LRESULT(0),
             };
             if let Ok(mut m) = model.lock() {
                 let _ = m.handle_confirm_key(wparam.0 as u32, extra, now, pt);
             }
-            LRESULT(0)
-        }
-        WM_CLOSE => {
-            host.borrow_mut().shutting_down = true;
-            destroy_all_windows(&host);
-            // SAFETY: ends the overlay UI thread loop cleanly.
-            unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -779,6 +1011,7 @@ pub struct WinOverlay {
     thread_id: u32,
     pub model: Arc<Mutex<BuddyModel>>,
     config: Arc<Mutex<OverlayConfig>>,
+    layout: Arc<Mutex<DisplayLayout>>,
 }
 
 impl WinOverlay {
@@ -789,19 +1022,30 @@ impl WinOverlay {
         on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
         let cfg = Arc::new(Mutex::new(config));
+        let layout = Arc::new(Mutex::new(DisplayLayout { monitors: Vec::new() }));
         let primary_hwnd = Arc::new(AtomicIsize::new(0));
         let model_bg = Arc::clone(&model);
         let cfg_bg = Arc::clone(&cfg);
+        let layout_bg = Arc::clone(&layout);
         let primary_bg = Arc::clone(&primary_hwnd);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
 
         std::thread::Builder::new()
             .name("freefall-buddy-overlay".into())
             .spawn(move || {
+                // Register thread-local Esc hook context (holds Arcs, never HostState RefCell).
+                ESC_HOOK_CTX.with(|cell| {
+                    *cell.borrow_mut() = Some(EscHookContext {
+                        model: Arc::clone(&model_bg),
+                        layout: Arc::clone(&layout_bg),
+                    });
+                });
+
                 // SAFETY: Per-Monitor-V2 DPI awareness + Win32 window class + message loop on this thread.
                 unsafe {
                     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                     let Ok(module) = GetModuleHandleW(None) else {
+                        ESC_HOOK_CTX.with(|c| *c.borrow_mut() = None);
                         let _ = ready_tx.send(Err("overlay: GetModuleHandleW failed".into()));
                         return;
                     };
@@ -819,14 +1063,19 @@ impl WinOverlay {
                         instance,
                         model: model_bg,
                         config: cfg_bg,
+                        layout: layout_bg,
                         primary_hwnd: primary_bg,
                         on_stop,
                         windows: Vec::new(),
+                        esc_hook: None,
+                        hidden: false,
+                        rebuild_pending: false,
                         shutting_down: false,
                     }));
 
                     if let Err(e) = create_monitor_windows(&host) {
                         destroy_all_windows(&host);
+                        ESC_HOOK_CTX.with(|c| *c.borrow_mut() = None);
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
@@ -839,6 +1088,8 @@ impl WinOverlay {
                     }
                     destroy_all_windows(&host);
                 }
+
+                ESC_HOOK_CTX.with(|c| *c.borrow_mut() = None);
             })
             .map_err(|e| format!("overlay: spawn thread: {e}"))?;
 
@@ -851,6 +1102,7 @@ impl WinOverlay {
             thread_id,
             model,
             config: cfg,
+            layout,
         })
     }
 
@@ -873,7 +1125,17 @@ impl WinOverlay {
         }
     }
 
-    /// Update capture visibility (`WDA_EXCLUDEFROMCAPTURE` unless `drawings_visible && !private_mode`).
+    /// Toggle Settings > Privacy > "Let the model see Freefall" for a Companion overlay.
+    pub fn set_visible_to_capture(&self, visible: bool) {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.visible_to_capture = visible;
+        }
+        self.post_primary(WM_APP_REFRESH_AFFINITY);
+    }
+
+    /// Update drawing-layer capture visibility (`WDA_EXCLUDEFROMCAPTURE` unless
+    /// `drawings_visible && !private_mode`). Does NOT unhide a Companion overlay
+    /// whose `visible_to_capture` is `false`.
     pub fn set_capture_visibility(&self, drawings_visible: bool, private_mode: bool) {
         if let Ok(mut cfg) = self.config.lock() {
             cfg.drawings_visible = drawings_visible;
@@ -882,9 +1144,31 @@ impl WinOverlay {
         self.post_primary(WM_APP_REFRESH_AFFINITY);
     }
 
-    /// Hide all overlay windows without destroying them.
+    /// Forward a raw key event (e.g. from the global user-input monitor) to the
+    /// confirmation pill: drops `EVENT_TAG`, cancels on `VK_ESCAPE`, never approves on `VK_RETURN`.
+    pub fn handle_key_event(&self, vk: u32, extra_info: usize) -> ConfirmKeyOutcome {
+        let mut pt = POINT::default();
+        // SAFETY: plain cursor query.
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let pointer = self
+            .layout
+            .lock()
+            .map(|l| l.physical_to_logical(pt.x as f64, pt.y as f64))
+            .unwrap_or(Point::ZERO);
+        match self.model.lock() {
+            Ok(mut m) => m.handle_confirm_key(vk, extra_info, monotonic_now(), pointer),
+            Err(_) => ConfirmKeyOutcome::Ignored,
+        }
+    }
+
+    /// Hide all overlay windows, pause the 60 Hz timer, and clear `OwnWindows` pill rects.
     pub fn hide(&self) {
         self.post_primary(WM_APP_HIDE);
+    }
+
+    /// Show all overlay windows and resume the 60 Hz timer.
+    pub fn show(&self) {
+        self.post_primary(WM_APP_SHOW);
     }
 
     /// Compute the active pill layout for the current model state on `screen`.

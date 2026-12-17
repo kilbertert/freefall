@@ -5,13 +5,14 @@
 
 use freefall_windows::overlay::{
     APPROVE_SETTLE_SECS, AccessibilitySettings, Bubble, BubbleStyle, BuddyModel, BuddyState, Canvas, ColorScheme,
-    ConfirmKeyOutcome, ConfirmOutcome, ConfirmReply, ConfirmSource, DEFAULT_INK_FADE_SECS, EVENT_TAG, Flight,
-    FloatingSurfaceStyle, GUIDE_INK_SECONDS, InjectedInput, Ink, InkShape, MAX_INK_ITEMS, OverlayInputKind, OwnWindows,
-    PillHit, PillLayout, Point, Rect, Rgba, Size, TERMINAL_STATE_RESET_SECS, VK_ESCAPE, VK_RETURN, buddy,
-    drops_injected, duration, encode_png, fit_notice, gradient, live_injected_reason, measure_text, motion, ob,
-    palette, polyline_duration, polyline_length, polyline_point, radius, render_buddy_sheet, render_overlay_frame,
+    ConfirmKeyOutcome, ConfirmOutcome, ConfirmReply, ConfirmSource, DEFAULT_INK_FADE_SECS, DisplayLayout, EVENT_TAG,
+    Flight, FloatingSurfaceStyle, GUIDE_INK_SECONDS, InjectedInput, Ink, InkShape, MAX_INK_ITEMS, OverlayInputKind,
+    OverlayLayerKind, OwnWindows, PhysicalMonitor, PillHit, PillLayout, Point, Rect, Rgba, Size,
+    TERMINAL_STATE_RESET_SECS, VK_ESCAPE, VK_RETURN, buddy, drops_injected, duration, encode_png,
+    exclude_from_capture_for_layer, fit_notice, gradient, live_injected_reason, measure_text, motion, ob, palette,
+    polyline_duration, polyline_length, polyline_point, radius, render_buddy_sheet, render_overlay_frame,
     render_overlay_showcase, sdf_drop_canonical, should_exclude_companion, should_exclude_from_capture, space,
-    typography,
+    truncate_text_to_width, typography,
 };
 
 fn approx(a: f64, b: f64, eps: f64) {
@@ -737,4 +738,193 @@ fn drop_sdf_ink_clip_and_light_dark_png_showcases_render_cleanly() {
         let _ = std::fs::write(out.join("overlay-light.png"), &png_light);
         let _ = std::fs::write(out.join("overlay-dark.png"), &png_dark);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Regression Tests: Mixed-DPI Layout, Text Truncation, Layer Capture Policy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mixed_dpi_monitors_stay_disjoint_and_never_duplicate_buddy_or_pill() {
+    // Classic mixed-DPI layout: 1080p@1.0 primary, 4K@2.0 on the right, 1440p@1.25 on the left.
+    let layout = DisplayLayout::from_physical(&[
+        PhysicalMonitor {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+        },
+        PhysicalMonitor {
+            left: 1920,
+            top: 0,
+            width: 3840,
+            height: 2160,
+            scale: 2.0,
+        },
+        PhysicalMonitor {
+            left: -2560,
+            top: 0,
+            width: 2560,
+            height: 1440,
+            scale: 1.25,
+        },
+    ]);
+    assert_eq!(layout.monitors.len(), 3);
+    let m1 = layout.monitors[0];
+    let m2 = layout.monitors[1];
+    let m3 = layout.monitors[2];
+
+    // Monitor 2 starts at logical x = 1920 (NOT 1920/2 = 960), strictly disjoint from Monitor 1.
+    approx(m1.logical.x, 0.0, 1e-6);
+    approx(m1.logical.width, 1920.0, 1e-6);
+    approx(m2.logical.x, 1920.0, 1e-6);
+    approx(m2.logical.width, 1920.0, 1e-6);
+    approx(m3.logical.max_x(), 0.0, 1e-6);
+
+    for i in 0..layout.monitors.len() {
+        for j in (i + 1)..layout.monitors.len() {
+            assert!(
+                !layout.monitors[i]
+                    .logical
+                    .intersects_strictly(layout.monitors[j].logical),
+                "monitors {i} and {j} overlap: {:?} vs {:?}",
+                layout.monitors[i].logical,
+                layout.monitors[j].logical
+            );
+        }
+    }
+
+    // Round-trip physical <-> logical mapping on Monitor 2 (4K@2.0).
+    let log_m2_center = layout.physical_to_logical(3840.0, 1080.0);
+    approx(log_m2_center.x, 2880.0, 1e-6);
+    approx(log_m2_center.y, 540.0, 1e-6);
+    let phys_back = layout.logical_to_physical(log_m2_center.x, log_m2_center.y);
+    approx(phys_back.x, 3840.0, 1e-6);
+    approx(phys_back.y, 1080.0, 1e-6);
+
+    // Buddy + Confirmation Pill on Monitor 2 renders pill ONLY on Monitor 2, never on Monitor 1.
+    let mut model = BuddyModel::new(log_m2_center, 0.0);
+    model.follow_pointer = false;
+    model.pose.tip = log_m2_center;
+    model.request_confirm("m2-confirm", "Press Search", 5.0, 0.0);
+
+    let mut c1 = Canvas::with_physical_size(1920, 1080, 1.0);
+    let mut c2 = Canvas::with_physical_size(1920, 1080, 1.0);
+    let a11y = AccessibilitySettings::default();
+    let p1 = render_overlay_frame(&mut c1, &model, m1.logical.origin(), ColorScheme::Light, a11y);
+    let p2 = render_overlay_frame(&mut c2, &model, m2.logical.origin(), ColorScheme::Light, a11y);
+    assert!(p1.is_none(), "pill on Monitor 2 must never duplicate onto Monitor 1");
+    let pill = p2.expect("pill must render on Monitor 2");
+    assert!(pill.frame().x >= 1920.0 && pill.frame().max_x() <= 3840.0);
+
+    // Physical rect published to OwnWindows lands squarely inside Monitor 2 physical bounds [1920..5760].
+    let phys_pill = layout.logical_rect_to_physical(pill.frame());
+    assert!(phys_pill.x >= 1920.0 && phys_pill.max_x() <= 5760.0);
+    assert!(phys_pill.y >= 0.0 && phys_pill.max_y() <= 2160.0);
+}
+
+#[test]
+fn long_confirm_summary_and_ink_label_truncate_without_overlapping_controls() {
+    let long_summary = "Click the permanently delete all archived production databases button immediately right now";
+    let trunc_confirm = truncate_text_to_width(long_summary, typography::LABEL.size, 240.0);
+    assert!(trunc_confirm.ends_with('…'));
+    assert!(measure_text(&trunc_confirm, typography::LABEL.size) <= 240.0 + 1e-6);
+
+    let trunc_label = truncate_text_to_width(long_summary, typography::HEADLINE.size, 280.0);
+    assert!(trunc_label.ends_with('…'));
+    assert!(measure_text(&trunc_label, typography::HEADLINE.size) <= 280.0 + 1e-6);
+
+    // Render confirmation pill with long summary and verify pixels strictly between summary and "in N s" remain clean.
+    let mut model = BuddyModel::new(Point::new(300.0, 100.0), 0.0);
+    model.follow_pointer = false;
+    model.pose.tip = Point::new(300.0, 100.0);
+    model.request_confirm("long-1", long_summary, 5.0, 0.0);
+
+    let mut canvas = Canvas::new(640, 220, 1.0);
+    let layout = render_overlay_frame(
+        &mut canvas,
+        &model,
+        Point::ZERO,
+        ColorScheme::Light,
+        AccessibilitySettings {
+            force_solid: true,
+            ..Default::default()
+        },
+    )
+    .expect("confirm pill rendered");
+    let PillLayout::Confirm {
+        frame,
+        divider_x,
+        cancel_btn,
+        now_btn,
+        ..
+    } = layout
+    else {
+        panic!("expected confirm pill");
+    };
+    assert!(divider_x > frame.x + 240.0 + 36.0);
+    assert!(cancel_btn.x > divider_x);
+    assert!(now_btn.x > cancel_btn.max_x());
+
+    // Sample the vertical strip at x = frame.x + 6 + 22 + 8 + 244 (the 8pt gap between truncated summary and "in 5 s").
+    // Because the summary was truncated <= 240 DIPs, that gap must remain solid surface white (no ink bleed).
+    let gap_x = (frame.x + 6.0 + 22.0 + 8.0 + 244.0).round() as usize;
+    let mid_y = frame.mid_y().round() as usize;
+    let idx = (mid_y * canvas.width as usize + gap_x) * 4;
+    assert!(
+        canvas.pixels[idx] > 240 && canvas.pixels[idx + 1] > 240 && canvas.pixels[idx + 2] > 240,
+        "summary text bled into the gap before 'in N s': rgba={:?}",
+        &canvas.pixels[idx..idx + 4]
+    );
+}
+
+#[test]
+fn companion_and_drawing_capture_exclusion_follow_spec_3_7() {
+    // Companion overlay defaults to WDA_EXCLUDEFROMCAPTURE even when drawings are visible in full-screen mode.
+    assert!(exclude_from_capture_for_layer(
+        OverlayLayerKind::Companion,
+        false,
+        true,
+        false
+    ));
+    assert!(exclude_from_capture_for_layer(
+        OverlayLayerKind::Companion,
+        false,
+        false,
+        false
+    ));
+    assert!(exclude_from_capture_for_layer(
+        OverlayLayerKind::Companion,
+        false,
+        true,
+        true
+    ));
+    // Companion switches to WDA_NONE only when Settings > Privacy > "Let the model see Freefall" is on.
+    assert!(!exclude_from_capture_for_layer(
+        OverlayLayerKind::Companion,
+        true,
+        false,
+        true
+    ));
+
+    // Drawing overlay is visible to capture ONLY when drawings_visible && !private_mode.
+    assert!(!exclude_from_capture_for_layer(
+        OverlayLayerKind::Drawing,
+        false,
+        true,
+        false
+    ));
+    assert!(exclude_from_capture_for_layer(
+        OverlayLayerKind::Drawing,
+        true,
+        false,
+        false
+    ));
+    assert!(exclude_from_capture_for_layer(
+        OverlayLayerKind::Drawing,
+        true,
+        true,
+        true
+    ));
 }
