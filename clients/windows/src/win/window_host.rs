@@ -15,8 +15,10 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+use windows::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
@@ -300,6 +302,7 @@ impl D2dPresenter {
         if w == 0 || h == 0 {
             return false;
         }
+        let dpi = 96.0 * canvas.scale();
         let target = match &self.target {
             Some(t) => t,
             None => {
@@ -308,6 +311,8 @@ impl D2dPresenter {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
                         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
+                    dpiX: dpi,
+                    dpiY: dpi,
                     ..Default::default()
                 };
                 let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
@@ -323,7 +328,7 @@ impl D2dPresenter {
             }
         };
 
-        // SAFETY: target matches hwnd; resize if canvas dimensions changed.
+        // SAFETY: target matches hwnd; keep pixel size and DPI synced across monitor moves.
         unsafe {
             let cur = target.GetPixelSize();
             if cur.width != w || cur.height != h {
@@ -333,14 +338,15 @@ impl D2dPresenter {
                     return false;
                 }
             }
+            target.SetDpi(dpi, dpi);
             let bgra = canvas.to_bgra_premultiplied();
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                dpiX: 96.0 * canvas.scale(),
-                dpiY: 96.0 * canvas.scale(),
+                dpiX: dpi,
+                dpiY: dpi,
             };
             let bitmap = match target.CreateBitmap(
                 D2D_SIZE_U { width: w, height: h },
@@ -351,8 +357,14 @@ impl D2dPresenter {
                 Ok(b) => b,
                 Err(_) => return false,
             };
+            let dest = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: w as f32 / canvas.scale(),
+                bottom: h as f32 / canvas.scale(),
+            };
             target.BeginDraw();
-            target.DrawBitmap(&bitmap, None, 1.0, Default::default(), None);
+            target.DrawBitmap(&bitmap, Some(&dest), 1.0, Default::default(), None);
             if target.EndDraw(None, None).is_err() {
                 self.target = None;
                 return false;
@@ -684,12 +696,15 @@ pub fn clipboard_write_text(hwnd: HWND, text: &str) -> Result<(), String> {
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| format!("GlobalAlloc: {e}"))?;
             let dst = GlobalLock(hmem) as *mut u16;
             if dst.is_null() {
+                let _ = GlobalFree(Some(hmem));
                 return Err("GlobalLock returned null".into());
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
             let _ = GlobalUnlock(hmem);
-            SetClipboardData(CF_UNICODETEXT_ID, Some(windows::Win32::Foundation::HANDLE(hmem.0)))
-                .map_err(|e| format!("SetClipboardData: {e}"))?;
+            if let Err(e) = SetClipboardData(CF_UNICODETEXT_ID, Some(windows::Win32::Foundation::HANDLE(hmem.0))) {
+                let _ = GlobalFree(Some(hmem));
+                return Err(format!("SetClipboardData: {e}"));
+            }
             Ok(())
         })();
         let _ = CloseClipboard();
