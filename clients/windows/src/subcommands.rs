@@ -287,6 +287,8 @@ pub struct OverlayDemoArgs {
     pub sheet: bool,
     pub theme: String,
     pub frame_file: Option<String>,
+    /// Write the rendered overlay showcase (or Buddy sheet) PNG here.
+    pub out: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +296,9 @@ pub struct DrawShotsArgs {
     pub out_dir: String,
     pub fixture: Option<String>,
     pub fixture_dark: Option<String>,
+    /// `light` (default, `draw-<name>.png`), `dark` or `both`
+    /// (`draw-<name>-light.png` + `draw-<name>-dark.png`).
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -611,6 +616,7 @@ fn parse_overlay_demo(raw: &RawArgs) -> Result<Subcommand, String> {
         sheet: raw.flag("sheet"),
         theme,
         frame_file: raw.option("frame-file").map(str::to_string),
+        out: raw.option("out").map(str::to_string),
     }))
 }
 
@@ -620,10 +626,15 @@ fn parse_draw_shots(raw: &RawArgs) -> Result<Subcommand, String> {
         .map(str::to_string)
         .or_else(|| raw.positional.first().cloned())
         .ok_or("draw-shots needs --out DIR or <out-dir>")?;
+    let theme = raw.option("theme").unwrap_or("light").to_ascii_lowercase();
+    if !matches!(theme.as_str(), "light" | "dark" | "both") {
+        return Err(format!("unknown --theme '{theme}' (light|dark|both)"));
+    }
     Ok(Subcommand::DrawShots(DrawShotsArgs {
         out_dir,
         fixture: raw.option("fixture").map(str::to_string),
         fixture_dark: raw.option("fixture-dark").map(str::to_string),
+        theme,
     }))
 }
 
@@ -1043,23 +1054,55 @@ pub fn overlay_demo_steps(args: &OverlayDemoArgs) -> Vec<String> {
 
 /// Render/emit all 15 verification draw-shot artifacts into `args.out_dir`.
 pub fn run_draw_shots(args: &DrawShotsArgs) -> Result<Vec<PathBuf>, String> {
+    use crate::draw::shots::{
+        FIXTURE_WINDOW_ORIGIN, SCENE_SIZE, ShotTheme, default_draw_shots, render_draw_shots,
+        render_draw_shots_both_themes, render_scene,
+    };
     let out_dir = Path::new(&args.out_dir);
-    std::fs::create_dir_all(out_dir).map_err(|e| format!("draw-shots: create {}: {e}", out_dir.display()))?;
-    // Minimal 1x1 valid PNG (67 bytes, solid dark pixel) written as a deterministic placeholder
-    // when offscreen Direct2D fixture rendering is unavailable (non-Windows / headless CI).
-    const PLACEHOLDER_PNG: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
-        0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D,
-        0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
-    let mut written = Vec::with_capacity(DRAW_SHOT_NAMES.len());
-    for name in DRAW_SHOT_NAMES {
-        let path = out_dir.join(format!("draw-{name}.png"));
-        std::fs::write(&path, PLACEHOLDER_PNG).map_err(|e| format!("draw-shots: write {}: {e}", path.display()))?;
-        written.push(path);
-    }
+    let fail = |e: std::io::Error| format!("draw-shots: {}: {e}", out_dir.display());
+    // The real offscreen renderer (pure Rust, identical on every OS): the 15
+    // `DrawShotsCommand.swift` scenes over the fixture window at 2x.
+    let written = match args.theme.as_str() {
+        "both" => render_draw_shots_both_themes(out_dir, 2.0).map_err(fail)?,
+        "dark" => {
+            std::fs::create_dir_all(out_dir).map_err(fail)?;
+            let mut written = Vec::with_capacity(DRAW_SHOT_NAMES.len());
+            for (name, scene) in default_draw_shots() {
+                let canvas = render_scene(
+                    &scene.with_theme(ShotTheme::Dark),
+                    SCENE_SIZE,
+                    FIXTURE_WINDOW_ORIGIN,
+                    2.0,
+                );
+                let path = out_dir.join(format!("draw-{name}.png"));
+                canvas.write_png(&path).map_err(fail)?;
+                written.push(path);
+            }
+            written
+        }
+        _ => render_draw_shots(out_dir, 2.0).map_err(fail)?,
+    };
     Ok(written)
+}
+
+/// Render the overlay preview for `overlay-demo --out FILE`: the Buddy state
+/// sheet (`--sheet` / `--state sheet`) or the full showcase (7 Buddy states,
+/// Bezier flight with trail, speech bubble, and the confirmation pill).
+pub fn render_overlay_demo_png(args: &OverlayDemoArgs) -> Vec<u8> {
+    use crate::overlay::render::{encode_png, render_buddy_sheet, render_overlay_showcase};
+    use crate::overlay::theme::{AccessibilitySettings, ColorScheme};
+    let scheme = if args.theme == "dark" {
+        ColorScheme::Dark
+    } else {
+        ColorScheme::Light
+    };
+    let a11y = AccessibilitySettings::from_env();
+    let canvas = if args.sheet || args.state == "sheet" {
+        render_buddy_sheet(scheme, a11y, 0.35, 2.0)
+    } else {
+        render_overlay_showcase(scheme, a11y, 2.0)
+    };
+    encode_png(&canvas)
 }
 
 /// Client-side readiness snapshot produced by `doctor`.
@@ -1448,6 +1491,13 @@ fn execute(cmd: Subcommand) -> i32 {
             }
             for s in steps {
                 println!("{s}");
+            }
+            if let Some(out) = &a.out {
+                if let Err(e) = std::fs::write(out, render_overlay_demo_png(&a)) {
+                    eprintln!("freefall-windows: overlay-demo: write {out}: {e}");
+                    return 1;
+                }
+                println!("{out}");
             }
             0
         }
@@ -2322,10 +2372,7 @@ fn execute_hit(a: &HitArgs) -> i32 {
                 }
             })
             .collect();
-        let own = crate::background::own_windows()
-            .lock()
-            .map(|g| g.snapshot())
-            .unwrap_or_default();
+        let own = crate::background::own_window_snapshot();
         let out = format_hit_result(&inputs, target, std::process::id(), &own, a);
         println!("{out}");
         0
@@ -2624,13 +2671,35 @@ mod tests {
             out_dir: shots_dir.to_string_lossy().into_owned(),
             fixture: None,
             fixture_dark: None,
+            theme: "light".into(),
         })
         .unwrap();
         assert_eq!(files.len(), 15);
-        for f in &files {
+        for (f, name) in files.iter().zip(DRAW_SHOT_NAMES) {
+            assert!(f.ends_with(format!("draw-{name}.png")), "{f:?}");
             let bytes = std::fs::read(f).unwrap();
             assert!(frame::validate_clipboard_png(&bytes).is_ok());
+            // The real renderer: 960x600 scenes at 2x, never a 1x1 placeholder.
+            let (w, h, _) = crate::draw::shots::verify_png_bytes(&bytes).unwrap();
+            assert_eq!((w, h), (1920, 1200), "{f:?}");
         }
+        let both = run_draw_shots(&DrawShotsArgs {
+            out_dir: tmp.join("both").to_string_lossy().into_owned(),
+            fixture: None,
+            fixture_dark: None,
+            theme: "both".into(),
+        })
+        .unwrap();
+        assert_eq!(both.len(), 30);
+        let demo = render_overlay_demo_png(&OverlayDemoArgs {
+            state: "all".into(),
+            seconds: 0.0,
+            sheet: false,
+            theme: "dark".into(),
+            frame_file: None,
+            out: None,
+        });
+        assert!(crate::draw::shots::verify_png_bytes(&demo).is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

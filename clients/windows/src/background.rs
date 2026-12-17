@@ -10,7 +10,6 @@
 //! modifiers (ctrl+s) are refused here: they need drive mode.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Mutex, OnceLock};
 
 use freefall_client_core::lines::Button;
 use freefall_client_core::plan::PlannedEvent;
@@ -449,11 +448,21 @@ impl OwnWindowRegistry {
     }
 }
 
-static OWN_WINDOWS: OnceLock<Mutex<OwnWindowRegistry>> = OnceLock::new();
+/// Point-in-time copy of the process-wide [`crate::overlay::OwnWindows`]
+/// registry: the ONE singleton the overlay (confirm pill, drawing cards) writes
+/// and Drive + Private `click_stack` reads, so Freefall's own clickable rects
+/// always sit on top of the z-order walk.
+pub fn own_window_snapshot() -> OwnWindowSnapshot {
+    crate::overlay::OwnWindows::shared().snapshot().into()
+}
 
-/// Process-wide `OwnWindows` registry shared between overlay UI and Drive click-stack checks.
-pub fn own_windows() -> &'static Mutex<OwnWindowRegistry> {
-    OWN_WINDOWS.get_or_init(|| Mutex::new(OwnWindowRegistry::new()))
+impl From<crate::overlay::OwnWindowsSnapshot> for OwnWindowSnapshot {
+    fn from(s: crate::overlay::OwnWindowsSnapshot) -> Self {
+        Self {
+            click_through: s.click_through,
+            taking_clicks: s.taking_clicks.iter().map(|r| [r.x, r.y, r.width, r.height]).collect(),
+        }
+    }
 }
 
 /// Raw top-level window row (in front-to-back z-order) fed to [`click_stack`].
@@ -905,6 +914,42 @@ mod tests {
             "replacement_unverified"
         );
         assert_eq!(slept, 30);
+    }
+
+    #[test]
+    fn overlay_pill_and_drawing_rects_feed_the_shared_click_stack() {
+        use crate::overlay::{OwnWindows, Rect};
+        // The overlay publishes into the ONE process-wide registry; the Drive
+        // click_stack reads the same singleton (no second registry to forget).
+        let shared = OwnWindows::shared();
+        shared.set_pill_rect(Some(Rect::new(4100.0, 4100.0, 160.0, 34.0)));
+        shared.set_taking_clicks("drawings", vec![Rect::new(5000.0, 5000.0, 260.0, 120.0)]);
+        let snap = own_window_snapshot();
+        assert!(snap.taking_clicks.contains(&[4098.0, 4098.0, 164.0, 38.0]), "{snap:?}");
+        assert!(snap.taking_clicks.contains(&[5000.0, 5000.0, 260.0, 120.0]), "{snap:?}");
+        let target = TargetBinding {
+            pid: 10,
+            start_time: 100,
+        };
+        let app = ClickWindowInput {
+            hwnd: 3,
+            pid: 10,
+            start_time: Some(100),
+            rect: [3000.0, 3000.0, 3000.0, 3000.0],
+            visible: true,
+            cloaked: false,
+            iconic: false,
+            alpha: 255,
+            owner_name: Some("Target".into()),
+        };
+        let stack = click_stack(&[app], target, 999, &snap);
+        let over_pill = hit_test(&stack, 4150.0, 4110.0).unwrap();
+        assert!(!over_pill.is_target, "the confirm pill covers the target app");
+        let over_card = hit_test(&stack, 5100.0, 5050.0).unwrap();
+        assert!(!over_card.is_target, "a drawing card covers the target app");
+        assert!(hit_test(&stack, 3500.0, 3500.0).unwrap().is_target);
+        shared.set_pill_rect(None);
+        shared.set_taking_clicks("drawings", Vec::new());
     }
 
     #[test]
