@@ -1,7 +1,11 @@
 //! Captured pixels to the frame that is sent, pure: D3D11 readback rows to a
 //! packed BGRA image, the full-screen crop, the Private-mode composite (only
-//! the target's own window captures on black, nothing else), downscaling,
+//! the target's own window captures on black, nothing else), password-field
+//! pixel blackout before downscaling/JPEG, multi-monitor & mixed Per-Monitor-V2
+//! DPI coordinate mapping, clipboard PNG validation/DIB conversion, downscaling,
 //! and the 24-bit BGR rows the JPEG encoder takes.
+
+use freefall_client_core::protocol::{DisplayInfo, Mode};
 
 /// Packed 8-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +229,439 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
              desktop of this PC, and include this line if you report it"
         )),
     }
+}
+
+/// Standard Windows 100% DPI baseline (96 DPI = scale 1.0).
+pub const STANDARD_DPI: f64 = 96.0;
+
+/// Largest clipboard PNG payload accepted for `copy X Y W H` (12 MiB, matching `Executor.maxClipboardPNG`).
+pub const MAX_CLIPBOARD_PNG: usize = 12 * 1024 * 1024;
+
+/// 8-byte PNG signature.
+pub const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Guide mode refusal string for `copy`.
+const COPY_GUIDE_REFUSAL: &str = "guide_mode: Guide never acts; point, circle or say instead";
+
+/// Paint solid black (`[0, 0, 0, 255]`) over every global screen rect in `rects`
+/// inside `img` (representing `region` in global physical pixels) with `margin_px`
+/// outward expansion. MUST run BEFORE downscale (`fit`) and JPEG encoding so
+/// password pixels never bleed via box filtering and never leave the machine.
+pub fn blackout_bgra(img: &mut Bgra, region: [f64; 4], rects: &[[f64; 4]], margin_px: f64) -> usize {
+    if rects.is_empty() || img.width == 0 || img.height == 0 || region[2] <= 0.0 || region[3] <= 0.0 {
+        return 0;
+    }
+    let sx = img.width as f64 / region[2];
+    let sy = img.height as f64 / region[3];
+    let margin = margin_px.max(0.0);
+    let mut painted = 0usize;
+    for &r in rects {
+        if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
+            continue;
+        }
+        let local = [
+            (r[0] - region[0]) * sx - margin,
+            (r[1] - region[1]) * sy - margin,
+            r[2] * sx + 2.0 * margin,
+            r[3] * sy + 2.0 * margin,
+        ];
+        let Some([x, y, w, h]) = clamp_rect(local, img.width, img.height) else {
+            continue;
+        };
+        for row in y..y + h {
+            let start = (row as usize * img.width as usize + x as usize) * 4;
+            let end = start + w as usize * 4;
+            for px in img.data[start..end].chunks_exact_mut(4) {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 255;
+            }
+        }
+        painted += 1;
+    }
+    painted
+}
+
+/// Paint solid black (`[0, 0, 0]`) over every global screen rect in `rects`
+/// inside a packed 24-bit RGB buffer (`width * height * 3` bytes) BEFORE encoding.
+pub fn blackout_rgb24(
+    rgb: &mut [u8],
+    width: u32,
+    height: u32,
+    region: [f64; 4],
+    rects: &[[f64; 4]],
+    margin_px: f64,
+) -> usize {
+    let needed = width as usize * height as usize * 3;
+    if rects.is_empty() || width == 0 || height == 0 || rgb.len() < needed || region[2] <= 0.0 || region[3] <= 0.0 {
+        return 0;
+    }
+    let sx = width as f64 / region[2];
+    let sy = height as f64 / region[3];
+    let margin = margin_px.max(0.0);
+    let mut painted = 0usize;
+    for &r in rects {
+        if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
+            continue;
+        }
+        let local = [
+            (r[0] - region[0]) * sx - margin,
+            (r[1] - region[1]) * sy - margin,
+            r[2] * sx + 2.0 * margin,
+            r[3] * sy + 2.0 * margin,
+        ];
+        let Some([x, y, w, h]) = clamp_rect(local, width, height) else {
+            continue;
+        };
+        for row in y..y + h {
+            let start = (row as usize * width as usize + x as usize) * 3;
+            let end = start + w as usize * 3;
+            rgb[start..end].fill(0);
+        }
+        painted += 1;
+    }
+    painted
+}
+
+/// One physical display under Windows Per-Monitor-V2 DPI awareness.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorInfo {
+    /// 1-based display id (primary display first, matching `WinCapture`).
+    pub id: u32,
+    pub primary: bool,
+    /// Physical pixel bounds `[x, y, width, height]` in virtual desktop coordinates.
+    pub rect: [f64; 4],
+    /// Horizontal effective DPI (`GetDpiForMonitor` / `MDT_EFFECTIVE_DPI`, default 96).
+    pub dpi_x: u32,
+    /// Vertical effective DPI (`GetDpiForMonitor` / `MDT_EFFECTIVE_DPI`, default 96).
+    pub dpi_y: u32,
+}
+
+impl MonitorInfo {
+    pub fn scale_x(&self) -> f64 {
+        if self.dpi_x == 0 {
+            1.0
+        } else {
+            self.dpi_x as f64 / STANDARD_DPI
+        }
+    }
+
+    pub fn scale_y(&self) -> f64 {
+        if self.dpi_y == 0 {
+            1.0
+        } else {
+            self.dpi_y as f64 / STANDARD_DPI
+        }
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale_x()
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.rect[0] && x < self.rect[0] + self.rect[2] && y >= self.rect[1] && y < self.rect[1] + self.rect[3]
+    }
+
+    pub fn contains_rect(&self, r: [f64; 4]) -> bool {
+        r[2] > 0.0
+            && r[3] > 0.0
+            && r[0] >= self.rect[0]
+            && r[1] >= self.rect[1]
+            && r[0] + r[2] <= self.rect[0] + self.rect[2]
+            && r[1] + r[3] <= self.rect[1] + self.rect[3]
+    }
+
+    /// Convert logical DIP offsets on this monitor into physical pixels.
+    pub fn dip_to_physical(&self, dx_dip: f64, dy_dip: f64) -> (f64, f64) {
+        (dx_dip * self.scale_x(), dy_dip * self.scale_y())
+    }
+
+    /// Convert physical pixel offsets on this monitor into logical DIPs.
+    pub fn physical_to_dip(&self, dx_px: f64, dy_px: f64) -> (f64, f64) {
+        (dx_px / self.scale_x(), dy_px / self.scale_y())
+    }
+
+    /// Protocol `DisplayInfo` with real Per-Monitor-V2 DPI scale and virtual origin.
+    pub fn to_display_info(&self) -> DisplayInfo {
+        DisplayInfo {
+            id: self.id,
+            width_pt: self.rect[2],
+            height_pt: self.rect[3],
+            scale: self.scale(),
+            origin: [self.rect[0], self.rect[1]],
+        }
+    }
+}
+
+fn rect_intersection_area(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    if x1 > x0 && y1 > y0 { (x1 - x0) * (y1 - y0) } else { 0.0 }
+}
+
+/// Select the monitor containing global point `(x, y)`, falling back to the primary
+/// monitor (never assuming display id 1 unconditionally).
+pub fn select_display_for_point(monitors: &[MonitorInfo], x: f64, y: f64) -> Option<u32> {
+    monitors
+        .iter()
+        .find(|m| m.contains(x, y))
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first())
+        .map(|m| m.id)
+}
+
+/// Select the monitor showing the largest part of the first visible target window
+/// (in topmost-first z-order). On ties, keeps the earlier monitor (primary first).
+pub fn select_display_for_windows(monitors: &[MonitorInfo], windows: &[[f64; 4]]) -> Option<u32> {
+    for &w in windows {
+        if w[2] <= 0.0 || w[3] <= 0.0 {
+            continue;
+        }
+        let mut best: Option<(u32, f64)> = None;
+        for m in monitors {
+            let area = rect_intersection_area(w, m.rect);
+            if area > 0.0 && best.is_none_or(|(_, prev)| area > prev) {
+                best = Some((m.id, area));
+            }
+        }
+        if let Some((id, _)) = best {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Detect when EVERY normal window of the bound app left `current` display and
+/// moved cleanly onto one other display (matching `Capture.swift:movedDisplay`).
+pub fn moved_display(current: u32, monitors: &[MonitorInfo], windows: &[[f64; 4]]) -> Option<u32> {
+    let rects: Vec<[f64; 4]> = windows.iter().copied().filter(|r| r[2] >= 8.0 && r[3] >= 8.0).collect();
+    if rects.is_empty() {
+        return None;
+    }
+    let mut destination: Option<u32> = None;
+    for m in monitors {
+        if m.id == current && rects.iter().any(|&r| rect_intersection_area(r, m.rect) > 0.0) {
+            return None;
+        }
+        if rects.iter().all(|&r| m.contains_rect(r)) {
+            if destination.is_some() {
+                return None;
+            }
+            destination = Some(m.id);
+        }
+    }
+    destination
+}
+
+/// Active Per-Monitor-V2 DPI scale at global physical point `(x, y)` (defaults to 1.0).
+pub fn dpi_scale_at(monitors: &[MonitorInfo], x: f64, y: f64) -> f64 {
+    monitors
+        .iter()
+        .find(|m| m.contains(x, y))
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first())
+        .map_or(1.0, MonitorInfo::scale)
+}
+
+/// Map a frame pixel `(px, py)` (in `0..frame[0]`, `0..frame[1]`) to global physical
+/// screen coordinates across any monitor origin/DPI.
+pub fn map_frame_to_screen(region: [f64; 4], frame: [u32; 2], px: i64, py: i64) -> Result<(f64, f64), String> {
+    if frame[0] == 0 || frame[1] == 0 || region[2] <= 0.0 || region[3] <= 0.0 {
+        return Err("no_frame_mapping".into());
+    }
+    freefall_client_core::plan::Mapping { region, frame }.to_global(px, py)
+}
+
+/// Map a global physical screen point `(gx, gy)` back into frame pixels (`None` if outside `region`).
+pub fn map_screen_to_frame(region: [f64; 4], frame: [u32; 2], gx: f64, gy: f64) -> Option<(i64, i64)> {
+    if frame[0] == 0 || frame[1] == 0 || region[2] <= 0.0 || region[3] <= 0.0 || !gx.is_finite() || !gy.is_finite() {
+        return None;
+    }
+    let lx = gx - region[0];
+    let ly = gy - region[1];
+    if lx < 0.0 || ly < 0.0 || lx >= region[2] || ly >= region[3] {
+        return None;
+    }
+    let px = ((lx * frame[0] as f64) / region[2]).floor() as i64;
+    let py = ((ly * frame[1] as f64) / region[3]).floor() as i64;
+    Some((px.clamp(0, frame[0] as i64 - 1), py.clamp(0, frame[1] as i64 - 1)))
+}
+
+/// Parsed PNG header summary for clipboard validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PngHeader {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+}
+
+/// Validate a PNG payload for `copy X Y W H`:
+/// - Non-empty and `<= 12 MiB` (`MAX_CLIPBOARD_PNG`)
+/// - Starts with the 8-byte PNG signature (`89 50 4E 47 0D 0A 1A 0A`)
+/// - If an `IHDR` chunk is present (>= 24 bytes), verifies positive width/height (`<= 16384`).
+pub fn validate_clipboard_png(png: &[u8]) -> Result<PngHeader, String> {
+    if png.is_empty() || png.len() > MAX_CLIPBOARD_PNG || !png.starts_with(&PNG_MAGIC) {
+        return Err("bad_command: copy came without a picture".into());
+    }
+    if png.len() >= 24 && &png[12..16] == b"IHDR" {
+        let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            return Err("bad_command: copy came without a picture".into());
+        }
+        return Ok(PngHeader {
+            width,
+            height,
+            bytes: png.len(),
+        });
+    }
+    Ok(PngHeader {
+        width: 0,
+        height: 0,
+        bytes: png.len(),
+    })
+}
+
+/// Decode base64 PNG from `computer.commands[].image`, failing fast if the decoded
+/// payload would exceed `MAX_CLIPBOARD_PNG` (12 MiB) or fails PNG signature validation.
+pub fn decode_base64_png(b64: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((b64.len() / 4).saturating_mul(3).min(MAX_CLIPBOARD_PNG));
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad = 0usize;
+    let mut finished = false;
+    for b in b64.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if finished || (pad > 0 && b != b'=') {
+            return Err("bad_command: copy came without a picture".into());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                0
+            }
+            _ => return Err("bad_command: copy came without a picture".into()),
+        };
+        quad[qlen] = v;
+        qlen += 1;
+        if qlen == 4 {
+            if pad > 2 {
+                return Err("bad_command: copy came without a picture".into());
+            }
+            let emit = 3 - pad;
+            if out.len() + emit > MAX_CLIPBOARD_PNG {
+                return Err("bad_command: copy came without a picture".into());
+            }
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            if emit >= 2 {
+                out.push((quad[1] << 4) | (quad[2] >> 2));
+            }
+            if emit == 3 {
+                out.push((quad[2] << 6) | quad[3]);
+            }
+            qlen = 0;
+            if pad > 0 {
+                finished = true;
+            }
+        }
+    }
+    if qlen != 0 {
+        return Err("bad_command: copy came without a picture".into());
+    }
+    validate_clipboard_png(&out)?;
+    Ok(out)
+}
+
+/// Outcome of executing `copy X Y W H`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyResult {
+    pub ok: bool,
+    pub via: &'static str,
+    pub error: Option<String>,
+}
+
+/// Execute `copy X Y W H` respecting mode rules and the `12 MiB` PNG safety cap.
+pub fn copy_picture(
+    mode: Mode,
+    png: Option<&[u8]>,
+    write_clipboard: impl FnOnce(&[u8]) -> Result<(), String>,
+) -> CopyResult {
+    if mode == Mode::Guide {
+        return CopyResult {
+            ok: false,
+            via: "none",
+            error: Some(COPY_GUIDE_REFUSAL.into()),
+        };
+    }
+    let Some(bytes) = png else {
+        return CopyResult {
+            ok: false,
+            via: "none",
+            error: Some("bad_command: copy came without a picture".into()),
+        };
+    };
+    if let Err(e) = validate_clipboard_png(bytes) {
+        return CopyResult {
+            ok: false,
+            via: "none",
+            error: Some(e),
+        };
+    }
+    if mode == Mode::DryRun {
+        return CopyResult {
+            ok: true,
+            via: "dry-run",
+            error: None,
+        };
+    }
+    match write_clipboard(bytes) {
+        Ok(()) => CopyResult {
+            ok: true,
+            via: "clipboard",
+            error: None,
+        },
+        Err(_) => CopyResult {
+            ok: false,
+            via: "none",
+            error: Some("copy_failed".into()),
+        },
+    }
+}
+
+/// Encode a `Bgra` image into a Win32 `CF_DIB` buffer (`BITMAPINFOHEADER` + bottom-up 32bpp BGRA)
+/// for universal Windows clipboard paste compatibility alongside registered `"PNG"`.
+pub fn bgra_to_dib(img: &Bgra) -> Vec<u8> {
+    let header_size: u32 = 40;
+    let row_bytes = img.width as usize * 4;
+    let image_size = row_bytes * img.height as usize;
+    let mut out = Vec::with_capacity(header_size as usize + image_size);
+    // BITMAPINFOHEADER (40 bytes, little-endian)
+    out.extend_from_slice(&header_size.to_le_bytes()); // biSize
+    out.extend_from_slice(&(img.width as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(img.height as i32).to_le_bytes()); // biHeight (positive = bottom-up DIB)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    out.extend_from_slice(&(image_size as u32).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..img.height as usize).rev() {
+        let start = y * row_bytes;
+        out.extend_from_slice(&img.data[start..start + row_bytes]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -596,5 +1033,97 @@ mod tests {
         assert_eq!(stride, 12);
         assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
         assert_eq!(buf.len(), 24);
+    }
+
+    #[test]
+    fn multi_monitor_selection_and_mixed_dpi_mapping() {
+        let monitors = [
+            MonitorInfo {
+                id: 1,
+                primary: true,
+                rect: [0.0, 0.0, 2560.0, 1440.0],
+                dpi_x: 144, // 150%
+                dpi_y: 144,
+            },
+            MonitorInfo {
+                id: 2,
+                primary: false,
+                rect: [-1920.0, 0.0, 1920.0, 1080.0],
+                dpi_x: 96, // 100%
+                dpi_y: 96,
+            },
+            MonitorInfo {
+                id: 3,
+                primary: false,
+                rect: [2560.0, 0.0, 3840.0, 2160.0],
+                dpi_x: 192, // 200%
+                dpi_y: 192,
+            },
+        ];
+        assert_eq!(monitors[0].scale(), 1.5);
+        assert_eq!(monitors[1].scale(), 1.0);
+        assert_eq!(monitors[2].scale(), 2.0);
+        assert_eq!(select_display_for_point(&monitors, -500.0, 200.0), Some(2));
+        assert_eq!(select_display_for_point(&monitors, 3000.0, 500.0), Some(3));
+        assert_eq!(dpi_scale_at(&monitors, 3000.0, 500.0), 2.0);
+        assert_eq!(monitors[2].dip_to_physical(48.0, 48.0), (96.0, 96.0));
+        // Target window mostly on display 3 -> selects display 3 (not hardcoded to display 1).
+        assert_eq!(
+            select_display_for_windows(&monitors, &[[2500.0, 100.0, 800.0, 600.0]]),
+            Some(3)
+        );
+        // Moved cleanly from display 1 to display 2.
+        assert_eq!(moved_display(1, &monitors, &[[-1500.0, 100.0, 600.0, 400.0]]), Some(2));
+        // Straddling displays 1 and 2 is NOT a move.
+        assert_eq!(moved_display(1, &monitors, &[[-200.0, 100.0, 600.0, 400.0]]), None);
+        // Round-trip frame <-> screen on negative-origin display 2.
+        let region = [-1920.0, 0.0, 1920.0, 1080.0];
+        let frame = [960, 540];
+        let (gx, gy) = map_frame_to_screen(region, frame, 100, 50).unwrap();
+        assert_eq!((gx, gy), (-1719.0, 101.0));
+        assert_eq!(map_screen_to_frame(region, frame, gx, gy), Some((100, 50)));
+    }
+
+    #[test]
+    fn clipboard_png_validation_base64_and_dib() {
+        let mut valid_png = Vec::new();
+        valid_png.extend_from_slice(&PNG_MAGIC);
+        valid_png.extend_from_slice(&13u32.to_be_bytes());
+        valid_png.extend_from_slice(b"IHDR");
+        valid_png.extend_from_slice(&2u32.to_be_bytes());
+        valid_png.extend_from_slice(&3u32.to_be_bytes());
+        let hdr = validate_clipboard_png(&valid_png).unwrap();
+        assert_eq!((hdr.width, hdr.height), (2, 3));
+
+        // Oversized (> 12 MiB) refused.
+        let mut huge = vec![0u8; MAX_CLIPBOARD_PNG + 1];
+        huge[..8].copy_from_slice(&PNG_MAGIC);
+        assert!(validate_clipboard_png(&huge).is_err());
+
+        // Non-PNG refused.
+        assert!(validate_clipboard_png(b"not a png").is_err());
+
+        // Mode gating: Guide refuses, DryRun skips write, Background/Drive writes.
+        assert!(!copy_picture(Mode::Guide, Some(&valid_png), |_| Ok(())).ok);
+        let dry = copy_picture(Mode::DryRun, Some(&valid_png), |_| panic!("must not write"));
+        assert_eq!((dry.ok, dry.via), (true, "dry-run"));
+        let ok = copy_picture(Mode::Background, Some(&valid_png), |_| Ok(()));
+        assert_eq!((ok.ok, ok.via), (true, "clipboard"));
+        let fail = copy_picture(Mode::Drive, Some(&valid_png), |_| Err("denied".into()));
+        assert_eq!((fail.ok, fail.error.as_deref()), (false, Some("copy_failed")));
+
+        // Base64 decode of minimal valid PNG header ("iVBORw0KGgo=" = 8-byte PNG_MAGIC).
+        let decoded = decode_base64_png("iVBORw0KGgo=").unwrap();
+        assert_eq!(decoded, PNG_MAGIC);
+
+        // DIB encoding produces 40-byte BITMAPINFOHEADER + bottom-up rows.
+        let mut img = Bgra::black(2, 2);
+        img.data[0] = 11; // top row
+        img.data[8] = 22; // bottom row
+        let dib = bgra_to_dib(&img);
+        assert_eq!(dib.len(), 40 + 16);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(dib[40], 22, "bottom row comes first in bottom-up CF_DIB");
+        assert_eq!(dib[48], 11, "top row comes last");
     }
 }

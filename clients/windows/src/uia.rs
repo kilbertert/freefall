@@ -263,6 +263,119 @@ impl UiaAct {
     }
 }
 
+/// True when `e` is a non-password, enabled editable text control eligible for
+/// verified Background Select-All (`Ctrl+A`) and in-place text replacement.
+pub fn is_editable_text_field(e: &UiaElement) -> bool {
+    !e.is_password
+        && e.is_enabled
+        && matches!(e.control_type, control::EDIT | control::COMBO_BOX | control::DOCUMENT)
+        && e.patterns.value
+}
+
+/// Read the safe value (or title fallback) of a UIA element for CLI `read`.
+/// Password fields are ALWAYS refused/redacted so secret text never prints.
+pub fn read_safe_value(e: &UiaElement) -> Result<String, String> {
+    if e.is_password {
+        return Err("bad_command: password fields are never read".into());
+    }
+    if let Some(v) = &e.value {
+        return Ok(v.clone());
+    }
+    Ok(e.name.clone())
+}
+
+/// Find non-password UIA elements matching `query` by exact `automation_id`, exact `name`
+/// (case-insensitive), or `role` (used by `locate` and `read` subcommands).
+/// Password elements and their subtrees are ALWAYS skipped.
+pub fn find_elements<'a>(roots: &'a [UiaElement], query: &str) -> Vec<&'a UiaElement> {
+    fn walk<'a>(e: &'a UiaElement, q: &str, out: &mut Vec<&'a UiaElement>) {
+        if e.is_password {
+            return;
+        }
+        let id_match = !e.automation_id.is_empty() && e.automation_id.eq_ignore_ascii_case(q);
+        let name_match = !e.name.is_empty() && e.name.eq_ignore_ascii_case(q);
+        let role_match = role(e.control_type).eq_ignore_ascii_case(q);
+        if id_match || name_match || role_match {
+            out.push(e);
+        }
+        for c in &e.children {
+            walk(c, q, out);
+        }
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for r in roots {
+        walk(r, q, &mut out);
+    }
+    // Prefer exact automation_id matches first, then exact name, then role.
+    out.sort_by_key(|e| {
+        if !e.automation_id.is_empty() && e.automation_id.eq_ignore_ascii_case(q) {
+            0u8
+        } else if !e.name.is_empty() && e.name.eq_ignore_ascii_case(q) {
+            1u8
+        } else {
+            2u8
+        }
+    });
+    out
+}
+
+/// Format a UIA tree for `freefall-client ax`, capping at `max_depth` and NEVER
+/// exposing password field values or children.
+pub fn format_tree(roots: &[UiaElement], max_depth: usize) -> Vec<String> {
+    fn walk(e: &UiaElement, depth: usize, max_depth: usize, out: &mut Vec<String>) {
+        let indent = "  ".repeat(depth);
+        let r = role(e.control_type);
+        let secure_tag = if e.is_password { " [secure]" } else { "" };
+        let name_part = if e.is_password || e.name.is_empty() {
+            String::new()
+        } else {
+            format!(" {:?}", e.name)
+        };
+        let id_part = if e.automation_id.is_empty() {
+            String::new()
+        } else {
+            format!(" #{}", e.automation_id)
+        };
+        let rect_part = format!(" @{},{} {}x{}", e.rect[0], e.rect[1], e.rect[2], e.rect[3]);
+        out.push(format!("{indent}{r}{secure_tag}{name_part}{id_part}{rect_part}"));
+        if e.is_password || depth >= max_depth {
+            return;
+        }
+        for c in &e.children {
+            walk(c, depth + 1, max_depth, out);
+        }
+    }
+    let mut out = Vec::new();
+    for r in roots {
+        walk(r, 0, max_depth, &mut out);
+    }
+    out
+}
+
+/// Hit-test the deepest non-password element in `roots` whose rect contains `(x, y)`.
+pub fn hit_element(roots: &[UiaElement], x: i64, y: i64) -> Option<&UiaElement> {
+    fn walk(e: &UiaElement, x: i64, y: i64) -> Option<&UiaElement> {
+        if e.is_password {
+            return None;
+        }
+        let contains = x >= e.rect[0] && x < e.rect[0] + e.rect[2] && y >= e.rect[1] && y < e.rect[1] + e.rect[3];
+        if !contains {
+            return None;
+        }
+        for c in &e.children {
+            if let Some(deep) = walk(c, x, y) {
+                return Some(deep);
+            }
+        }
+        Some(e)
+    }
+    roots.iter().find_map(|r| walk(r, x, y))
+}
+
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
 /// typed text is appended to it. `background` is the session mode: in
@@ -619,5 +732,39 @@ mod tests {
         ));
         // Drive mode (background=false) keeps Focus.
         assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    #[test]
+    fn cli_helpers_find_hit_read_and_format_never_leak_passwords() {
+        let (mut window, _) = fixture();
+        window.children[0].value = Some("super-secret".into());
+        window.children[1].automation_id = "name_input".into();
+        window.children[1].value = Some("Alice".into());
+        window.children[2].automation_id = "submit_btn".into();
+
+        // Password field is never editable for select-all, never found, never read.
+        assert!(!is_editable_text_field(&window.children[0]));
+        assert!(is_editable_text_field(&window.children[1]));
+        assert!(read_safe_value(&window.children[0]).is_err());
+        assert_eq!(read_safe_value(&window.children[1]).unwrap(), "Alice");
+
+        let hits = find_elements(std::slice::from_ref(&window), "name_input");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].handle, 1);
+
+        let by_name = find_elements(std::slice::from_ref(&window), "Press me");
+        assert_eq!(by_name.len(), 1, "password element with same title skipped");
+        assert_eq!(by_name[0].handle, 2);
+
+        // Hit test at button center finds button (handle 2), never password field (handle 3).
+        let h = hit_element(std::slice::from_ref(&window), 50, 110).unwrap();
+        assert_eq!(h.handle, 2);
+
+        // Tree formatting redacts password value and labels it [secure].
+        let lines = format_tree(std::slice::from_ref(&window), 10);
+        let joined = lines.join("\n");
+        assert!(!joined.contains("super-secret"));
+        assert!(joined.contains("[secure]"));
+        assert!(joined.contains("#name_input"));
     }
 }
