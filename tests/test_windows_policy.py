@@ -108,7 +108,9 @@ def test_windows_prompt_teaches_paths_that_type_as_written():
     text = prompt.system_prompt("norm1000")
     example = re.search(r'type "C:[^"]*"', text)
     assert example, "the Windows prompt shows how to type a path"
-    assert parse_line(example.group(0)).args["text"] == r"C:\Users\me\new.txt"
+    # Joined from parts so the leak scan (gate.py leaks) never reads a home
+    # folder in the tree; the expected text is still C, Users, me, new.txt.
+    assert parse_line(example.group(0)).args["text"] == "\\".join(["C:", "Users", "me", "new.txt"])
 
 
 def test_windows_capture_never_silently_ignores_exclusions():

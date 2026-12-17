@@ -426,3 +426,219 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
     );
     assert!(b.input.held().is_empty(), "nothing went down");
 }
+
+// ---------------------------------------------------------------------------
+// The integrated desktop app and CLI (acceptance QA-01, QA-05, QA-06, QA-07)
+// ---------------------------------------------------------------------------
+
+/// A fresh scratch folder for one test's output (removed and recreated).
+fn scratch(label: &str) -> PathBuf {
+    let dir = repo().join(".scratch").join(format!("e2e-{label}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Width and height from a PNG's IHDR; fails unless it is a PNG.
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert!(bytes.len() > 24, "too short for a PNG: {} bytes", bytes.len());
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+    assert_eq!(&bytes[12..16], b"IHDR");
+    let be = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+    (be(16), be(20))
+}
+
+fn pngs_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "png"))
+        .collect();
+    out.sort();
+    out
+}
+
+fn run_ok(exe: &str, args: &[&std::ffi::OsStr]) -> String {
+    let out = Command::new(exe).args(args).output().expect("start the binary");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{exe} {args:?} failed ({:?})\nstdout: {stdout}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+fn os<S: AsRef<std::ffi::OsStr> + ?Sized>(s: &S) -> &std::ffi::OsStr {
+    s.as_ref()
+}
+
+#[test]
+fn freefall_app_cli_renders_and_self_tests() {
+    if !enabled() {
+        return;
+    }
+    let app = env!("CARGO_BIN_EXE_Freefall");
+    // The GUI-subsystem binary still answers on redirected stdio.
+    let version = run_ok(app, &[os("--version")]);
+    assert_eq!(version.trim(), format!("Freefall {}", env!("CARGO_PKG_VERSION")));
+
+    let dir = scratch("freefall-app");
+    for surface in ["popover", "onboarding", "settings", "history", "overlay", "disclosure"] {
+        for theme in ["light", "dark"] {
+            let file = dir.join(format!("{surface}-{theme}.png"));
+            run_ok(
+                app,
+                &[
+                    os("--shot"),
+                    os(surface),
+                    os("--theme"),
+                    os(theme),
+                    os("--out"),
+                    file.as_os_str(),
+                ],
+            );
+            let (w, h) = png_size(&std::fs::read(&file).unwrap());
+            // The smallest real surface is the 480x250 disclosure modal.
+            assert!(w >= 360 && h >= 250, "{surface} {theme}: {w}x{h}");
+        }
+    }
+
+    let onboarding = dir.join("onboarding");
+    run_ok(app, &[os("--render-onboarding"), onboarding.as_os_str()]);
+    let shots = pngs_in(&onboarding);
+    assert_eq!(shots.len(), 30, "15 onboarding states in Light and Dark: {shots:?}");
+    for s in &shots {
+        let (w, h) = png_size(&std::fs::read(s).unwrap());
+        assert!(w >= 720 && h >= 700, "{s:?}: {w}x{h}");
+    }
+
+    // The real isolated brain (FREEFALL_PYTHON), the Demo model and the
+    // disclosure gate: QA-01. A missing brain fails rather than skips.
+    std::env::var("FREEFALL_PYTHON").expect("FREEFALL_WINDOWS_E2E=1 needs FREEFALL_PYTHON for --self-test");
+    let self_test = dir.join("self-test");
+    run_ok(app, &[os("--self-test"), self_test.as_os_str()]);
+    let result: String = std::fs::read_to_string(self_test.join("result.json"))
+        .unwrap()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(result.contains("\"ok\":true"), "{result}");
+    assert!(result.contains("\"disclosure_gate_held\":true"), "{result}");
+    assert!(self_test.join("brain.log").is_file());
+    assert!(pngs_in(&self_test).len() >= 3, "{:?}", pngs_in(&self_test));
+}
+
+#[test]
+fn cli_doctor_draw_shots_overlay_and_elements() {
+    if !enabled() {
+        return;
+    }
+    let cli = env!("CARGO_BIN_EXE_freefall-windows");
+    let doctor = run_ok(cli, &[os("doctor"), os("--json")]);
+    assert!(doctor.contains("\"platform\""), "{doctor}");
+    assert!(doctor.contains("\"displays\":[{"), "the runner has a display: {doctor}");
+
+    let dir = scratch("cli");
+    let shots = dir.join("draw");
+    run_ok(cli, &[os("draw-shots"), shots.as_os_str(), os("--theme"), os("both")]);
+    let files = pngs_in(&shots);
+    assert_eq!(files.len(), 30, "15 drawing scenes in Light and Dark: {files:?}");
+    for f in &files {
+        assert_eq!(png_size(&std::fs::read(f).unwrap()), (1920, 1200), "{f:?}");
+    }
+    let overlay = dir.join("overlay-dark.png");
+    run_ok(
+        cli,
+        &[
+            os("overlay-demo"),
+            os("--theme"),
+            os("dark"),
+            os("--out"),
+            overlay.as_os_str(),
+        ],
+    );
+    png_size(&std::fs::read(&overlay).unwrap());
+
+    // The numbered element table of the real fixture, as the brain sees it:
+    // the button is listed, the password field's secret never is.
+    let _fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let table = loop {
+        let out = Command::new(cli)
+            .args(["elements", "--app", "freefall-fixture", "--json"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() && text.contains("Press me") {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "elements: {text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(!table.contains(SECRET), "the password field was read: {table}");
+}
+
+#[test]
+fn open_target_plans_and_clipboard_png_round_trip() {
+    if !enabled() {
+        return;
+    }
+    use freefall_windows::open_target::{LinkError, OpenError, OpenPlan, ShowWindow, plan_open};
+    use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    use windows::core::w;
+
+    win::init().unwrap();
+    let known = win::open::known_folders();
+    assert!(!known.documents.is_empty() && !known.home.is_empty(), "{known:?}");
+    let catalog = win::open::discover_apps();
+    let plan = |raw: &str, mode: Mode| plan_open(raw, mode, None, &known, &win::open::is_plain_folder, &catalog);
+
+    // Background opens a link without stealing focus; Drive brings it forward.
+    match plan("https://example.com", Mode::Background).unwrap() {
+        OpenPlan::Launch { kind, show, .. } => {
+            assert_eq!(kind, "url");
+            assert_eq!(show, ShowWindow::NoActivate);
+        }
+        other => panic!("{other:?}"),
+    }
+    match plan("https://example.com", Mode::Drive).unwrap() {
+        OpenPlan::Launch { show, .. } => assert_eq!(show, ShowWindow::Normal),
+        other => panic!("{other:?}"),
+    }
+    // A spoken Known Folder resolves on the real profile; dry-run launches nothing.
+    match plan("documents", Mode::DryRun).unwrap() {
+        OpenPlan::DryRun { kind, .. } => assert_eq!(kind, "folder"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        plan("javascript:alert(1)", Mode::Background).unwrap_err(),
+        OpenError::Link(LinkError::SchemeRefused)
+    );
+    assert_eq!(
+        plan("https://example.com", Mode::Guide).unwrap_err(),
+        OpenError::GuideMode
+    );
+
+    // copy: a real PNG lands on the clipboard as PNG and CF_DIB.
+    let rgba: Vec<u8> = (0..16).flat_map(|i| [i * 16, 0x62, 0x33, 0xFF]).collect();
+    let png = freefall_windows::draw::shots::encode_png(4, 4, &rgba).unwrap();
+    win::open::write_clipboard_png(&png).unwrap();
+    // SAFETY: read-only clipboard format queries.
+    unsafe {
+        const CF_DIB: u32 = 8;
+        assert!(IsClipboardFormatAvailable(CF_DIB).is_ok(), "CF_DIB on the clipboard");
+        let png_format = RegisterClipboardFormatW(w!("PNG"));
+        assert!(
+            png_format != 0 && IsClipboardFormatAvailable(png_format).is_ok(),
+            "PNG on the clipboard"
+        );
+    }
+    // A corrupt or oversized picture is refused before the clipboard is touched.
+    assert!(win::open::write_clipboard_png(b"not a png").is_err());
+}
