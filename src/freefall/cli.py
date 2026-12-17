@@ -650,7 +650,8 @@ def _model_fixes(
         fix = f"The configured model {cfg.provider} needs {env}, which is not set. Set {env} in your environment{hint}."
         app_name = app[0]
         if app_name and APP_PROVIDERS.get(app_name.lower()) != key_vendor:
-            fix += f" This is only for a brain you start in this terminal: Freefall.app uses {app_name}."
+            app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
+            fix += f" This is only for a brain you start in this terminal: {app_label} uses {app_name}."
         fixes.append(fix)
     elif vendor in LOCAL_SERVERS and vendor not in local_up:
         name, start = LOCAL_SERVERS[vendor]

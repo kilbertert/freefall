@@ -7,9 +7,12 @@ on-device speech Handy cache/locale detection are always exercised in CI.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import locale
 import os
+import signal
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -255,6 +258,8 @@ def test_windows_chatgpt_discovery_pathext_and_security(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(_win32, "win32_security_available", lambda: True)
     monkeypatch.setattr(_win32, "current_user_sid", lambda: USER_SID)
+    for var in ("APPDATA", "LOCALAPPDATA", "ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)", "PROGRAMFILES(X86)"):
+        monkeypatch.delenv(var, raising=False)
 
     unsafe_paths: set[Path] = set()
 
@@ -331,6 +336,8 @@ def test_windows_chatgpt_child_env_and_spawn_argv(monkeypatch, tmp_path):
 
     sysroot = tmp_path / "Windows"
     (sysroot / "System32").mkdir(parents=True)
+    cmd_exe = sysroot / "System32" / "cmd.exe"
+    cmd_exe.write_bytes(b"MZ")
     codex_dir = tmp_path / "npm"
     codex_dir.mkdir()
     codex_cmd = codex_dir / "codex.cmd"
@@ -340,7 +347,7 @@ def test_windows_chatgpt_child_env_and_spawn_argv(monkeypatch, tmp_path):
 
     env_in = {
         "SYSTEMROOT": str(sysroot),
-        "COMSPEC": str(sysroot / "System32" / "cmd.exe"),
+        "COMSPEC": str(cmd_exe),
         "USERPROFILE": str(tmp_path),
         "APPDATA": str(tmp_path / "Roaming"),
         "LOCALAPPDATA": str(tmp_path / "Local"),
@@ -359,12 +366,20 @@ def test_windows_chatgpt_child_env_and_spawn_argv(monkeypatch, tmp_path):
     # .exe spawns directly; .cmd wraps in System32\cmd.exe /d /c call; metacharacters are refused.
     assert chatgpt._spawn_argv([str(codex_exe), "login", "status"], trimmed) == [str(codex_exe), "login", "status"]
     wrapped = chatgpt._spawn_argv([str(codex_cmd), "app-server", "-c", 'web_search="disabled"'], trimmed)
-    assert wrapped[:4] == [os.path.join(str(sysroot), "System32", "cmd.exe"), "/d", "/c", "call"]
+    assert wrapped[:4] == [str(cmd_exe), "/d", "/c", "call"]
     assert wrapped[4:] == [str(codex_cmd), "app-server", "-c", 'web_search="disabled"']
 
     for bad_arg in ("foo&calc", "foo|bar", "foo>out", "%APPDATA%", "a\nb"):
         with pytest.raises(OSError, match="unsafe"):
             chatgpt._spawn_argv([str(codex_cmd), bad_arg], trimmed)
+
+    # A tampered/untrusted or missing SYSTEMROOT\System32\cmd.exe must be refused (fail closed).
+    monkeypatch.setattr(_win32, "is_safe_owner", lambda p: Path(p).resolve() != cmd_exe.resolve())
+    with pytest.raises(OSError, match="trusted Windows cmd.exe"):
+        chatgpt._spawn_argv([str(codex_cmd), "login", "status"], trimmed)
+    monkeypatch.setattr(_win32, "is_safe_owner", lambda p: True)
+    with pytest.raises(OSError, match="trusted Windows cmd.exe"):
+        chatgpt._spawn_argv([str(codex_cmd), "login", "status"], {"SYSTEMROOT": str(tmp_path / "missing-win")})
 
     # Without SYSTEMROOT/WINDIR, an untrusted or relative COMSPEC is refused (fail closed).
     monkeypatch.delenv("SYSTEMROOT", raising=False)
@@ -372,6 +387,132 @@ def test_windows_chatgpt_child_env_and_spawn_argv(monkeypatch, tmp_path):
     monkeypatch.delenv("COMSPEC", raising=False)
     with pytest.raises(OSError, match="trusted Windows cmd.exe"):
         chatgpt._spawn_argv([str(codex_cmd), "login", "status"], {"COMSPEC": "cmd.exe"})
+
+
+def test_windows_symlink_extension_mismatch_and_batch_target(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(_win32, "win32_security_available", lambda: True)
+    monkeypatch.setattr(_win32, "is_safe_owner", lambda p: True)
+
+    sysroot = tmp_path / "Windows"
+    (sysroot / "System32").mkdir(parents=True)
+    cmd_exe = sysroot / "System32" / "cmd.exe"
+    cmd_exe.write_bytes(b"MZ")
+
+    real_exe = tmp_path / "real" / "codex.exe"
+    real_exe.parent.mkdir()
+    real_exe.write_bytes(b"MZ")
+    real_cmd = tmp_path / "real" / "codex.cmd"
+    real_cmd.write_text("@echo off\r\n", encoding="utf-8")
+    real_js = tmp_path / "real" / "codex.js"
+    real_js.write_text("console.log(1)\n", encoding="utf-8")
+
+    # Non-executable link name pointing to .exe is refused; .exe link pointing to .js is refused.
+    txt_link = tmp_path / "links" / "codex.txt"
+    txt_link.parent.mkdir()
+    txt_link.symlink_to(real_exe)
+    assert chatgpt.trusted_executable(txt_link) is None
+
+    js_link = tmp_path / "links" / "codex-js.exe"
+    js_link.symlink_to(real_js)
+    assert chatgpt.trusted_executable(js_link) is None
+
+    # .exe symlink pointing to .cmd resolves to the .cmd target and still wraps through trusted cmd.exe.
+    cmd_link = tmp_path / "links" / "codex-batch.exe"
+    cmd_link.symlink_to(real_cmd)
+    assert chatgpt.trusted_executable(cmd_link) == str(cmd_link)
+    wrapped = chatgpt._spawn_argv([str(cmd_link), "login", "status"], {"SYSTEMROOT": str(sysroot)})
+    assert wrapped == [str(cmd_exe), "/d", "/c", "call", str(real_cmd.resolve()), "login", "status"]
+
+
+def test_windows_process_tree_termination_and_callers(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    sysroot = tmp_path / "Windows"
+    (sysroot / "System32").mkdir(parents=True)
+    taskkill = sysroot / "System32" / "taskkill.exe"
+    taskkill.write_bytes(b"MZ")
+    monkeypatch.setenv("SYSTEMROOT", str(sysroot))
+    monkeypatch.setattr(_win32, "is_safe_owner", lambda p: True)
+
+    # Trusted System32\taskkill.exe is invoked with /F /T /PID and CREATE_NO_WINDOW.
+    calls: list[tuple[list[str], dict]] = []
+    kills: list[tuple[int, int]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    assert _win32.terminate_process_tree(4242) is True
+    assert calls[0][0] == [str(taskkill), "/F", "/T", "/PID", "4242"]
+    assert kills == []
+
+    # Untrusted/writable taskkill.exe is refused and falls back to os.kill(pid, SIGTERM).
+    calls.clear()
+    monkeypatch.setattr(_win32, "is_safe_owner", lambda p: False)
+    assert _win32.terminate_process_tree(4343) is True
+    assert calls == []
+    assert kills == [(4343, signal.SIGTERM)]
+
+    # Wire check: accounts.run_status timeout, _kill_leftovers, and ProcessTransport.close all call terminate_process_tree.
+    terminated: list[int] = []
+    monkeypatch.setattr(_win32, "terminate_process_tree", lambda pid, **kw: (terminated.append(pid), True)[1])
+
+    # 1. accounts.run_status timeout
+    class _HangingPopen:
+        pid = 5151
+        returncode = None
+
+        def __init__(self, *a, **kw):
+            self._calls = 0
+
+        def communicate(self, timeout=None):
+            self._calls += 1
+            if self._calls == 1:
+                raise subprocess.TimeoutExpired("codex", timeout)
+            return b"", None
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(subprocess, "Popen", _HangingPopen)
+    assert accounts.run_status(["C:\\tools\\codex.exe", "login", "status"], {}, str(tmp_path), timeout=0.1) is None
+    assert 5151 in terminated
+
+    # 2. chatgpt._kill_leftovers
+    monkeypatch.setattr(chatgpt, "_LIVE_PIDS", {6161})
+    chatgpt._kill_leftovers()
+    assert 6161 in terminated
+
+    # 3. ProcessTransport.close when process ignores EOF and times out
+    class _FakeStdin:
+        def is_closing(self):
+            return False
+
+        def close(self):
+            pass
+
+    class _FakeProc:
+        pid = 7171
+        returncode = None
+        stdin = _FakeStdin()
+
+        def __init__(self):
+            self._wait_calls = 0
+
+        async def wait(self):
+            self._wait_calls += 1
+            if self._wait_calls == 1:
+                raise TimeoutError
+            self.returncode = 1
+            return 1
+
+    transport = chatgpt.ProcessTransport(["codex.exe"], env={})
+    transport.proc = _FakeProc()
+    asyncio.run(transport.close())
+    assert 7171 in terminated
 
 
 def test_windows_chatgpt_fails_closed_when_win32_security_unavailable(monkeypatch, tmp_path):

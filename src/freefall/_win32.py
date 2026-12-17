@@ -7,6 +7,9 @@ platforms except for pure-data constants and pure-Python ACL evaluation.
 from __future__ import annotations
 
 import ctypes
+import os
+import signal
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -589,6 +592,59 @@ def user_locale_name() -> str:
     except (OSError, AttributeError):
         pass
     return ""
+
+
+def terminate_process_tree(pid: int, *, timeout: float = 5.0) -> bool:
+    """Terminate ``pid`` and its descendant processes on Windows.
+
+    Runs trusted ``%SystemRoot%\\System32\\taskkill.exe /F /T /PID <pid>``
+    (verified with ``is_safe_owner`` and ``CREATE_NO_WINDOW``) so `.cmd`/`.bat`
+    wrappers do not orphan grandchildren holding stdout/stderr pipes open.
+    Falls back to ``os.kill(pid, signal.SIGTERM)`` when ``taskkill.exe`` is
+    unavailable, untrusted, or returns an error.
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    used_taskkill = False
+    root = (
+        os.environ.get("SYSTEMROOT")
+        or os.environ.get("SystemRoot")
+        or os.environ.get("WINDIR")
+        or os.environ.get("windir")
+        or ""
+    )
+    if root:
+        taskkill = Path(root) / "System32" / "taskkill.exe"
+        try:
+            real = taskkill.resolve(strict=True)
+        except (OSError, RuntimeError):
+            real = None
+        if (
+            real is not None
+            and real.is_file()
+            and taskkill.suffix.lower() == ".exe"
+            and real.suffix.lower() == ".exe"
+            and all(is_safe_owner(x) for x in {taskkill.parent, real, real.parent})
+        ):
+            try:
+                res = subprocess.run(
+                    [str(taskkill), "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if res.returncode == 0:
+                    return True
+                used_taskkill = True
+            except (OSError, subprocess.SubprocessError):
+                pass
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except OSError:
+        return used_taskkill
 
 
 def ensure_dpi_aware() -> None:

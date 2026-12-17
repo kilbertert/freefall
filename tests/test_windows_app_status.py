@@ -228,6 +228,22 @@ def test_windows_selected_key_report_and_all_good_line(monkeypatch):
     assert "Settings > Privacy & security > Microphone" in mic_fixes[0]
     assert "System Settings" not in mic_fixes[0]
 
+    # _model_fixes uses "Freefall" (not "Freefall.app") when terminal and app providers differ on Windows.
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
+    fixes = cli.doctor_fixes(
+        [],
+        {"openrouter"},
+        set(),
+        Config(provider="anthropic:claude-haiku-5-5"),
+        host_app="Windows Terminal",
+        app=("OpenRouter", True),
+        app_installed=True,
+    )
+    assert len(fixes) == 1
+    assert "Freefall uses OpenRouter." in fixes[0]
+    assert "Freefall.app" not in fixes[0]
+
 
 def test_windows_doctor_end_to_end(monkeypatch, capsys, tmp_path):
     _as_windows(monkeypatch)

@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from . import _win32
 from .providers import chatgpt
 
 TIMEOUT = 5.0  # seconds per status command
@@ -152,8 +153,9 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
-            # Windows has neither killpg nor SIGKILL: stop the CLI itself.
-            if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+            if sys.platform == "win32":
+                _win32.terminate_process_tree(p.pid)
+            elif hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
                 os.killpg(p.pid, signal.SIGKILL)
             else:
                 p.kill()
@@ -162,7 +164,11 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
         try:
             p.communicate(timeout=1)
         except subprocess.TimeoutExpired:
-            pass
+            p.kill()
+            try:
+                p.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
         return None
     return p.returncode, out[:LIMIT].decode("utf-8", "replace")
 

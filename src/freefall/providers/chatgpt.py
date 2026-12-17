@@ -313,7 +313,11 @@ def trusted_executable(path: str | Path) -> str | None:
     if not real.is_file():
         return None
     if sys.platform == "win32":
-        if real.suffix.lower() not in _WIN_ALLOWED_EXTS or _is_unc_path(str(real)):
+        if (
+            p.suffix.lower() not in _WIN_ALLOWED_EXTS
+            or real.suffix.lower() not in _WIN_ALLOWED_EXTS
+            or _is_unc_path(str(real))
+        ):
             return None
     elif not os.access(real, os.X_OK):
         return None
@@ -462,13 +466,23 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
 
 def _spawn_argv(argv: list[str], env: dict[str, str] | None = None) -> list[str]:
     """Prepare argv for process spawn. On Windows, run .cmd/.bat wrappers via
-    System32\\cmd.exe /d /c call so AutoRun is disabled, spaced paths with quoted
-    args do not trigger cmd.exe quote-stripping, and metacharacters are refused."""
+    trusted System32\\cmd.exe /d /c call so AutoRun is disabled, spaced paths
+    with quoted args do not trigger cmd.exe quote-stripping, and metacharacters
+    are refused."""
     if sys.platform != "win32" or not argv:
         return argv
-    if Path(argv[0]).suffix.lower() not in _WIN_CMD_EXTS:
+    exe = Path(argv[0])
+    try:
+        real = exe.resolve(strict=True)
+    except (OSError, RuntimeError):
+        real = exe
+    exe_is_batch = exe.suffix.lower() in _WIN_CMD_EXTS
+    real_is_batch = real.suffix.lower() in _WIN_CMD_EXTS
+    if not exe_is_batch and not real_is_batch:
         return argv
-    if any(_WIN_CMD_UNSAFE.search(part) for part in argv):
+    target = argv[0] if exe_is_batch else str(real)
+    wrapped = [target, *argv[1:]]
+    if any(_WIN_CMD_UNSAFE.search(part) for part in wrapped):
         raise OSError("refusing unsafe characters in Windows batch command")
     source = os.environ if env is None else env
     root = (
@@ -484,9 +498,9 @@ def _spawn_argv(argv: list[str], env: dict[str, str] | None = None) -> list[str]
         comspec = os.path.join(root, "System32", "cmd.exe")
     else:
         comspec = source.get("COMSPEC") or os.environ.get("COMSPEC") or ""
-        if not comspec or not trusted_executable(comspec):
-            raise OSError("cannot locate a trusted Windows cmd.exe")
-    return [comspec, "/d", "/c", "call", *argv]
+    if not comspec or not trusted_executable(comspec):
+        raise OSError("cannot locate a trusted Windows cmd.exe")
+    return [comspec, "/d", "/c", "call", *wrapped]
 
 
 def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
@@ -645,7 +659,10 @@ _LIVE_PIDS: set[int] = set()
 def _kill_leftovers() -> None:
     for pid in list(_LIVE_PIDS):
         try:
-            os.kill(pid, signal.SIGTERM)
+            if sys.platform == "win32":
+                _win32.terminate_process_tree(pid)
+            else:
+                os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
 
@@ -722,9 +739,12 @@ class ProcessTransport(Transport):
                     await p.wait()
             except (TimeoutError, ProcessLookupError, OSError):
                 try:
-                    p.kill()
+                    if sys.platform == "win32":
+                        _win32.terminate_process_tree(p.pid)
+                    else:
+                        p.kill()
                     await p.wait()
-                except ProcessLookupError:
+                except (ProcessLookupError, OSError):
                     pass
         _LIVE_PIDS.discard(p.pid)
         if self._err_task:
