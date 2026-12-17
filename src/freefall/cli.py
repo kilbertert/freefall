@@ -481,9 +481,11 @@ def selected_key_report(
     app_provider: str | None,
     app_key_saved: bool | None,
     *,
-    windows: bool = False,
+    windows: bool | None = None,
 ) -> list[str]:
     """Plain words: the selected model, and whether its key is available. Never a key value."""
+    if windows is None:
+        windows = sys.platform == "win32"
     lines = []
     key_vendor = _key_vendor(cfg.provider)
     if key_vendor is None:
