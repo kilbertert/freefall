@@ -46,6 +46,7 @@ SUB_CONTAINERS_AND_OBJECTS_INHERIT = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
 
 GRANT_ACCESS = 1
 SET_ACCESS = 2
+DENY_ACCESS = 3
 TRUSTEE_IS_SID = 0
 TRUSTEE_IS_UNKNOWN = 0
 
@@ -146,11 +147,12 @@ def evaluate_acl(
     others_write = False
     others_read = False
     for ace in acl.aces:
-        if ace.sid == SID_CREATOR_OWNER and (ace.flags & INHERIT_ONLY_ACE):
+        # In Windows NTFS semantics, INHERIT_ONLY_ACE applies only to future
+        # children (which receive their own effective ACE), never to the object itself.
+        if ace.flags & INHERIT_ONLY_ACE:
             continue
         if ace.ace_type == ACCESS_DENIED_ACE_TYPE:
-            if not (ace.flags & INHERIT_ONLY_ACE):
-                denied_by_sid[ace.sid] = denied_by_sid.get(ace.sid, 0) | ace.mask
+            denied_by_sid[ace.sid] = denied_by_sid.get(ace.sid, 0) | ace.mask
         elif ace.ace_type == ACCESS_ALLOWED_ACE_TYPE:
             if ace.sid in trusted:
                 continue
@@ -437,6 +439,15 @@ def set_private_dacl(path: Path) -> None:
 
 def grant_sid_access(path: Path, sid_str: str, access_mask: int, *, inherit: bool = False) -> None:
     """Add an ACCESS_ALLOWED ACE for ``sid_str`` onto ``path``'s DACL (Windows tests)."""
+    _modify_sid_ace(path, sid_str, access_mask, GRANT_ACCESS, inherit=inherit)
+
+
+def deny_sid_access(path: Path, sid_str: str, access_mask: int, *, inherit: bool = False) -> None:
+    """Add an ACCESS_DENIED ACE for ``sid_str`` onto ``path``'s DACL (Windows tests)."""
+    _modify_sid_ace(path, sid_str, access_mask, DENY_ACCESS, inherit=inherit)
+
+
+def _modify_sid_ace(path: Path, sid_str: str, access_mask: int, access_mode: int, *, inherit: bool = False) -> None:
     kernel32, advapi32 = _security_dlls()
     old_dacl = ctypes.c_void_p()
     sd_ptr = ctypes.c_void_p()
@@ -459,7 +470,7 @@ def grant_sid_access(path: Path, sid_str: str, access_mask: int, *, inherit: boo
             raise ctypes.WinError(ctypes.get_last_error())
         ea = _EXPLICIT_ACCESS_W(
             grfAccessPermissions=access_mask,
-            grfAccessMode=GRANT_ACCESS,
+            grfAccessMode=access_mode,
             grfInheritance=SUB_CONTAINERS_AND_OBJECTS_INHERIT if inherit else 0,
             Trustee=_TRUSTEE_W(
                 pMultipleTrustee=None,
@@ -638,7 +649,7 @@ def terminate_process_tree(pid: int, *, timeout: float = 5.0) -> bool:
                 if res.returncode == 0:
                     return True
                 used_taskkill = True
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, TypeError):
                 pass
     try:
         os.kill(pid, signal.SIGTERM)

@@ -155,6 +155,7 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
         try:
             if sys.platform == "win32":
                 _win32.terminate_process_tree(p.pid)
+                p.kill()
             elif hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
                 os.killpg(p.pid, signal.SIGKILL)
             else:

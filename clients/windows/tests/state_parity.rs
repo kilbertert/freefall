@@ -384,8 +384,16 @@ fn chatgpt_plan_agent_accounts_and_offline_key_check() {
     let mut dirty_env = BTreeMap::new();
     dirty_env.insert("OPENAI_API_KEY".into(), format!("{}{}", "sk-", "z".repeat(20)));
     dirty_env.insert("LANG".into(), "en_US.UTF-8".into());
-    let home = Path::new("/tmp");
-    let exe = Path::new("/usr/bin/codex");
+    let home = if cfg!(windows) {
+        Path::new(r"C:\Temp")
+    } else {
+        Path::new("/tmp")
+    };
+    let exe = if cfg!(windows) {
+        Path::new(r"C:\Tools\codex.exe")
+    } else {
+        Path::new("/usr/bin/codex")
+    };
     let child_env = ChatGPTPlan::child_environment(&dirty_env, exe, home, None, None, &[], |_| true);
     assert!(!child_env.contains_key("OPENAI_API_KEY"));
     assert_eq!(child_env.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
@@ -399,7 +407,7 @@ fn chatgpt_plan_agent_accounts_and_offline_key_check() {
         None,
         &[],
         None,
-        |p| p.ends_with("codex"),
+        |p| p.file_stem().and_then(|s| s.to_str()) == Some("codex"),
         |_| true,
         |_exe, args, env, _dir| {
             assert_eq!(args, ["login", "status"]);

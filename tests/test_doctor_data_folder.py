@@ -10,10 +10,11 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 
 import pytest
 
-from freefall import datadir
+from freefall import _win32, datadir
 from freefall.app_notes import AppNotes
 from freefall.clock import SessionClock
 from freefall.telemetry import Telemetry
@@ -24,6 +25,8 @@ def joined(lines: list[str]) -> str:
 
 
 def test_an_empty_folder_says_so(tmp_path):
+    if sys.platform == "win32":
+        _win32.set_private_dacl(tmp_path)
     text = joined(datadir.report(tmp_path))
     assert str(tmp_path) in text
     assert "nothing stored yet" in text
@@ -77,18 +80,32 @@ def test_a_folder_other_users_can_read_is_reported_as_shared(tmp_path):
 def test_a_folder_that_cannot_be_written_is_reported(tmp_path):
     locked = tmp_path / "data"
     locked.mkdir()
-    os.chmod(locked, 0o500)
-    try:
-        text = joined(datadir.report(locked))
-    finally:
-        os.chmod(locked, 0o700)
+    if sys.platform == "win32":
+        _win32.set_private_dacl(locked)
+        _win32.deny_sid_access(locked, _win32.current_user_sid(), _win32.FILE_WRITE_DATA | _win32.FILE_APPEND_DATA)
+        try:
+            text = joined(datadir.report(locked))
+        finally:
+            _win32.set_private_dacl(locked)
+    else:
+        os.chmod(locked, 0o500)
+        try:
+            text = joined(datadir.report(locked))
+        finally:
+            os.chmod(locked, 0o700)
     assert "not writable" in text
 
 
 def test_reporting_writes_nothing(tmp_path):
+    if sys.platform == "win32":
+        _win32.set_private_dacl(tmp_path)
     AppNotes.in_data_dir(tmp_path).add("Mail", "sign with Best, Sam")
     before = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+    acl_before = _win32.read_path_acl(tmp_path) if sys.platform == "win32" else None
     datadir.report(tmp_path)
     after = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
     assert before == after
-    assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o700
+    if sys.platform == "win32":
+        assert _win32.read_path_acl(tmp_path) == acl_before
+    else:
+        assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o700

@@ -194,6 +194,13 @@ def test_windows_arch_check_precedence_handles_wow64_and_arm64():
 # --- Live PowerShell execution tests (run on Windows CI / hosts with pwsh) ---
 
 
+def _normalize_ps_output(text: str) -> str:
+    """Strip ANSI escape codes and PowerShell 7 error-view line-wrap prefixes."""
+    no_ansi = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    unwrapped = re.sub(r"\r?\n\s*\|\s*", " ", no_ansi)
+    return re.sub(r"\s+", " ", unwrapped)
+
+
 def _run_ps1(
     tmp_path: Path,
     ps_args: list[str],
@@ -206,20 +213,32 @@ def _run_ps1(
     tmp_dir.mkdir(exist_ok=True)
     marker = tmp_path / "msiexec_called.txt"
 
+    # Disable ANSI color and apply env_extra inside PowerShell as well so Windows
+    # pwsh cannot overwrite PROCESSOR_ARCHITECTURE back to the host arch at startup.
+    env_setup = [
+        "$ErrorActionPreference = 'Stop'",
+        "if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering = 'PlainText' }",
+    ]
+    for key, val in (env_extra or {}).items():
+        if val:
+            safe_val = val.replace("'", "''")
+            env_setup.append(f"$env:{key} = '{safe_val}'")
+        else:
+            env_setup.append(f"Remove-Item Env:{key} -ErrorAction SilentlyContinue")
+
     arg_tokens = " ".join(ps_args)
     if mock_msiexec:
-        wrapper = (
-            "$ErrorActionPreference = 'Stop'\n"
+        env_setup.append(
             f"function Start-Process {{ param([string]$FilePath, [string[]]$ArgumentList, [switch]$Wait, [switch]$PassThru) "
             f"[IO.File]::WriteAllText('{marker}', $FilePath + ' ' + ($ArgumentList -join ' ')); "
-            f"return [pscustomobject]@{{ ExitCode = 0 }} }}\n"
-            f"& '{SCRIPT}' {arg_tokens}\n"
+            f"return [pscustomobject]@{{ ExitCode = 0 }} }}"
         )
-    else:
-        wrapper = f"$ErrorActionPreference = 'Stop'\n& '{SCRIPT}' {arg_tokens}\n"
+    env_setup.append(f"& '{SCRIPT}' {arg_tokens}")
+    wrapper = "\n".join(env_setup) + "\n"
 
     env = {
         **os.environ,
+        "NO_COLOR": "1",
         "FREEFALL_ARCH": "AMD64",
         "FREEFALL_INSTALL_TMP": str(tmp_dir),
         **(env_extra or {}),
@@ -288,7 +307,7 @@ def test_ps1_refuses_bad_or_missing_hash_and_never_runs_msiexec(tmp_path, case):
 
     r = _run_ps1(tmp_path, ["-ReleaseUrl", f"'{release.as_uri()}'"], mock_msiexec=True)
     assert r.returncode != 0
-    combined = r.stdout + r.stderr
+    combined = _normalize_ps_output(r.stdout + r.stderr)
     assert want_err in combined and "nothing was installed" in combined
     assert not (tmp_path / "msiexec_called.txt").exists()
     assert list((tmp_path / "worktmp").iterdir()) == []
@@ -332,7 +351,7 @@ def test_ps1_refuses_arm64_and_32bit_architectures(tmp_path, env_extra, expected
         mock_msiexec=True,
     )
     assert r.returncode != 0
-    combined = r.stdout + r.stderr
+    combined = _normalize_ps_output(r.stdout + r.stderr)
     assert "x64 (AMD64)" in combined and expected_arch in combined
     assert not (tmp_path / "msiexec_called.txt").exists()
 
@@ -349,5 +368,5 @@ def test_ps1_refuses_arm64_and_32bit_architectures(tmp_path, env_extra, expected
 def test_ps1_refuses_cleartext_http_and_invalid_inputs(tmp_path, args, want_err):
     r = _run_ps1(tmp_path, args, mock_msiexec=True)
     assert r.returncode != 0
-    assert want_err in (r.stdout + r.stderr)
+    assert want_err in _normalize_ps_output(r.stdout + r.stderr)
     assert not (tmp_path / "msiexec_called.txt").exists()

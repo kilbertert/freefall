@@ -53,8 +53,10 @@ def codex(tmp_path, monkeypatch):
     settings = tmp_path / "stub-settings.json"
     log = tmp_path / "codex.jsonl"
     if sys.platform == "win32":
+        _win32.set_private_dacl(tmp_path)
         exe = tmp_path / "bin" / "codex.cmd"
         exe.parent.mkdir()
+        _win32.set_private_dacl(exe.parent)
         runner = tmp_path / "run_stub.py"
         runner.write_text(
             "import json, os, runpy\n"
@@ -63,6 +65,7 @@ def codex(tmp_path, monkeypatch):
             encoding="utf-8",
         )
         exe.write_text(f'@echo off\r\n"{sys.executable}" "{runner}" %*\r\n', encoding="utf-8")
+        _win32.set_private_dacl(exe)
     else:
         exe = tmp_path / "bin" / "codex"
         exe.parent.mkdir()
@@ -109,7 +112,9 @@ def make_exe(path: Path, mode=0o755) -> Path:
         path = path.with_suffix(".cmd")
     path.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "win32":
+        _win32.set_private_dacl(path.parent)
         path.write_text("@echo off\r\n", encoding="utf-8")
+        _win32.set_private_dacl(path)
     else:
         path.write_text("#!/bin/sh\n", encoding="utf-8")
         path.chmod(mode)
@@ -239,6 +244,7 @@ def test_codex_others_can_replace_is_refused(tmp_path, what):
         good = make_exe(tmp_path / "d/codex")
         link = tmp_path / "e" / good.name
         link.parent.mkdir()
+        _win32.set_private_dacl(link.parent)
         link.symlink_to(good)
         assert chatgpt.trusted_executable(link) == str(link)  # the path found is kept, not its target
         return

@@ -218,10 +218,12 @@ def test_element_tables_and_stores_are_the_same():
         assert _jsonable(got) == case["out"], case["in"]
 
 
-def test_event_plans_and_mappings_are_the_same():
+def test_event_plans_and_mappings_are_the_same(monkeypatch):
     from freefall.act import events
     from freefall.act.mapping import Mapping
 
+    # Fixture keycodes (e.g. cmd=0x37) are generated on the macOS host model.
+    host(monkeypatch, False)
     act = fixture()["act"]
     assert len(act["plans"]) >= 40
     fields = ("kind", "x", "y", "button", "click_state", "keycode", "key", "flags", "text", "dx", "dy", "ms")

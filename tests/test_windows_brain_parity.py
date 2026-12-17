@@ -57,6 +57,7 @@ def _program_files_acl() -> _win32.PathAcl:
             _ace(_win32.SID_ADMINISTRATORS, _win32.FILE_ALL_ACCESS),
             _ace(_win32.SID_USERS, _win32.FILE_GENERIC_READ | _win32.FILE_EXECUTE),
             _ace(_win32.SID_CREATOR_OWNER, _win32.GENERIC_ALL, flags=_win32.INHERIT_ONLY_ACE),
+            _ace(_win32.SID_AUTHENTICATED_USERS, _win32.GENERIC_WRITE, flags=_win32.INHERIT_ONLY_ACE),
         ),
     )
 

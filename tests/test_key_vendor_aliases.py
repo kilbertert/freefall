@@ -6,6 +6,7 @@ even when the key it actually reads (OPENAI_API_KEY) is set.
 """
 
 import asyncio
+import sys
 
 import pytest
 from test_firstrun import ALL_OK, _clear_keys, _session
@@ -65,5 +66,6 @@ def test_doctor_compares_the_key_vendor_with_the_app_provider(monkeypatch):
     assert "needs ANTHROPIC_API_KEY, which is not set" in fixes[0]
     assert all("only for a brain you start in this terminal" not in f for f in fixes)
     # A different key in the app still gets the note.
+    app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("OpenRouter", False))
-    assert fixes[0].endswith("This is only for a brain you start in this terminal: Freefall.app uses OpenRouter.")
+    assert fixes[0].endswith(f"This is only for a brain you start in this terminal: {app_label} uses OpenRouter.")
