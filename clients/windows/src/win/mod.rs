@@ -4,12 +4,15 @@
 pub mod audio;
 pub mod ax;
 pub mod capture;
+pub mod creds;
+pub mod hotkeys;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
 pub mod open;
 pub mod overlay;
 pub mod probe;
+pub mod startup;
 pub mod tts;
 
 use freefall_client_core::backend::Backends;

@@ -30,6 +30,7 @@ pub mod keys;
 pub mod open_target;
 pub mod overlay;
 pub mod secure_mask;
+pub mod state;
 pub mod subcommands;
 pub mod uia;
 pub mod winlist;
