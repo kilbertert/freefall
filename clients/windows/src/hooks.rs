@@ -309,7 +309,10 @@ impl ToleranceArbiter {
             return Decision::Ignore;
         }
         match e.kind {
-            UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
+            UserEventKind::KeyDown { .. }
+            | UserEventKind::MouseDown
+            | UserEventKind::MouseDrag
+            | UserEventKind::Scroll => Decision::Interrupt,
             UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
             UserEventKind::MouseMove => {
                 let window = self.tolerance.move_window_s();
