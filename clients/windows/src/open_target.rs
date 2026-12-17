@@ -1733,7 +1733,7 @@ fn valid_http_authority(authority: &str) -> bool {
     if authority.is_empty() || authority.contains('@') || authority.contains('%') {
         return false;
     }
-    let (host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+    let (host, port_opt, is_ipv6) = if let Some(rest) = authority.strip_prefix('[') {
         let Some((ipv6, after)) = rest.split_once(']') else {
             return false;
         };
@@ -1741,21 +1741,28 @@ fn valid_http_authority(authority: &str) -> bool {
             return false;
         }
         if after.is_empty() {
-            (ipv6, None)
+            (ipv6, None, true)
         } else if let Some(port) = after.strip_prefix(':') {
-            (ipv6, Some(port))
+            (ipv6, Some(port), true)
         } else {
             return false;
         }
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h, Some(p))
+        (h, Some(p), false)
     } else {
-        (authority, None)
+        (authority, None, false)
     };
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+    if host.is_empty() {
+        return false;
+    }
+    if !is_ipv6
+        && (host.contains(':')
+            || host.bytes().all(|b| b == b'.')
+            || host.starts_with('.')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')))
     {
         return false;
     }
@@ -1875,6 +1882,41 @@ pub fn quote_win32_arg(arg: &str) -> String {
     out
 }
 
+/// Extract the executable path from a Windows command line (quoted or unquoted),
+/// preserving spaces in unquoted paths up to the `.exe` boundary (e.g.
+/// `C:\Program Files\Mozilla Firefox\firefox.exe` or
+/// `C:\Program Files (x86)\App\app.exe -- "%1"`).
+pub fn extract_command_exe(cmd: &str) -> Option<String> {
+    let s = cmd.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let exe = if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else {
+        // `to_ascii_lowercase` preserves UTF-8 byte lengths 1:1.
+        let lower = s.to_ascii_lowercase();
+        let mut found_end = None;
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(".exe") {
+            let end = search_from + rel + 4;
+            let at_boundary = s[end..].is_empty() || s.as_bytes()[end].is_ascii_whitespace();
+            if at_boundary {
+                found_end = Some(end);
+                break;
+            }
+            search_from = end;
+        }
+        match found_end {
+            Some(end) => s[..end].trim(),
+            None => s.split_whitespace().next()?,
+        }
+    };
+    let exe = exe.trim();
+    (!exe.is_empty()).then(|| normalize_folder_path(exe))
+}
+
 /// Normalize a local path (resolving `.` and `..`, preserving Windows drive prefix or leading `/`).
 pub fn normalize_folder_path(raw: &str) -> String {
     let win = is_windows_drive_path(raw) || raw.contains('\\');
@@ -1946,16 +1988,22 @@ pub fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
 
     // Bit 1: HasLinkInfo
     if flags & 0x02 != 0 {
-        if pos + 28 > bytes.len() {
+        if pos.checked_add(28).is_none_or(|end| end > bytes.len()) {
             return None;
         }
         let info_size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        if info_size < 28 {
+            return None;
+        }
         let info_hdr_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
         let info_flags = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?);
         let local_base_off = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().ok()?) as usize;
         let suffix_off = u32::from_le_bytes(bytes[pos + 24..pos + 28].try_into().ok()?) as usize;
         let info_end = pos.checked_add(info_size)?;
-        if info_end <= bytes.len() && info_flags & 0x01 != 0 {
+        if info_end > bytes.len() {
+            return None;
+        }
+        if info_flags & 0x01 != 0 {
             let info = &bytes[pos..info_end];
             let target = if info_hdr_size >= 0x24 && info.len() >= 36 {
                 let uni_base = u32::from_le_bytes(info[28..32].try_into().ok()?) as usize;
@@ -1985,16 +2033,14 @@ pub fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
                 return Some(p);
             }
         }
-        if info_end <= bytes.len() {
-            pos = info_end;
-        }
+        pos = info_end;
     }
 
     // Skip StringData blocks (bits 2..6: NAME, RELATIVE_PATH, WORKING_DIR, ARGUMENTS, ICON_LOCATION)
     let is_unicode = flags & 0x80 != 0;
     for bit in [0x04u32, 0x08, 0x10, 0x20, 0x40] {
         if flags & bit != 0 {
-            if pos + 2 > bytes.len() {
+            if pos.checked_add(2).is_none_or(|end| end > bytes.len()) {
                 return None;
             }
             let count = u16::from_le_bytes(bytes[pos..pos + 2].try_into().ok()?) as usize;
@@ -2007,15 +2053,18 @@ pub fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
     }
 
     // ExtraData blocks: look for EnvironmentVariableDataBlock (signature 0xA0000001).
-    while pos + 4 <= bytes.len() {
+    while pos.checked_add(4).is_some_and(|end| end <= bytes.len()) {
         let block_size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
-        if block_size < 4 || pos + block_size > bytes.len() {
+        let Some(next_pos) = pos.checked_add(block_size) else {
+            break;
+        };
+        if block_size < 4 || next_pos > bytes.len() {
             break;
         }
         if block_size >= 788 {
             let sig = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?);
             if sig == 0xA000_0001 {
-                let block = &bytes[pos..pos + block_size];
+                let block = &bytes[pos..next_pos];
                 if let Some(p) = read_utf16z(block, 268).or_else(|| read_cstr(block, 8))
                     && p.to_ascii_lowercase().ends_with(".exe")
                 {
@@ -2023,7 +2072,7 @@ pub fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
                 }
             }
         }
-        pos += block_size;
+        pos = next_pos;
     }
     None
 }
@@ -2239,22 +2288,17 @@ pub fn resolve(
 }
 
 /// True when `app_path` refers to the bound Private-mode target application.
+/// When `bound.exe_path` is known, requires an exact canonical path match so a
+/// different binary sharing the same filename (e.g. `C:\Temp\notepad.exe`) cannot
+/// spoof the bound executable. Falls back to `bound.name` stem matching only when
+/// `bound.exe_path` is empty.
 pub fn is_bound_target_app(app_path: &str, bound: &BoundTarget) -> bool {
-    if !bound.exe_path.is_empty() && canonical_path_key(app_path) == canonical_path_key(&bound.exe_path) {
-        return true;
+    if !bound.exe_path.trim().is_empty() {
+        return canonical_path_key(app_path) == canonical_path_key(&bound.exe_path);
     }
     let candidate_stem = strip_exe(file_name_of(app_path));
     let bound_name_stem = strip_exe(file_name_of(&bound.name));
-    if !candidate_stem.is_empty() && candidate_stem.eq_ignore_ascii_case(bound_name_stem) {
-        return true;
-    }
-    if !bound.exe_path.is_empty() {
-        let bound_exe_stem = strip_exe(file_name_of(&bound.exe_path));
-        if !candidate_stem.is_empty() && candidate_stem.eq_ignore_ascii_case(bound_exe_stem) {
-            return true;
-        }
-    }
-    false
+    !candidate_stem.is_empty() && candidate_stem.eq_ignore_ascii_case(bound_name_stem)
 }
 
 /// Resolve and apply mode & Private-mode policy to an `open` target.

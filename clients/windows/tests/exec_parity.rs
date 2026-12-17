@@ -22,14 +22,15 @@ use freefall_windows::hooks::{
     WM_LBUTTONDOWN, WM_MOUSEMOVE, modified_type_refused, mouse_at, refused_chord,
 };
 use freefall_windows::open_target::{
-    AppEntry, AppSource, BoundTarget, KnownFolders, LinkError, OpenError, OpenPlan, OpenTarget, ShowWindow, link_url,
-    plan_open, quote_win32_arg, resolve, resolve_app,
+    AppEntry, AppSource, BoundTarget, KnownFolders, LinkError, OpenError, OpenPlan, OpenTarget, ShowWindow,
+    extract_command_exe, is_bound_target_app, link_url, parse_lnk_target, plan_open, quote_win32_arg, resolve,
+    resolve_app,
 };
 use freefall_windows::secure_mask::{
     FocusProbe, HoldReason, MaskScope, MaskVerdict, PageCheck, SCAN_MAX_NODES, SecureFieldMask, VisibleScan,
     anchor_intersects_secure_field, intersects_secure_field, scan_uia_password_rects,
 };
-use freefall_windows::subcommands::{self, DRAW_SHOT_NAMES};
+use freefall_windows::subcommands::{self, ActArgs, DRAW_SHOT_NAMES, parse_subcommand, run_act_lines};
 use freefall_windows::uia::{UiaElement, control};
 
 fn sample_folders() -> KnownFolders {
@@ -698,4 +699,192 @@ fn freefall_windows_binary_runs_subcommands_and_keeps_legacy_flags() {
     assert!(subcommands::KNOWN_SUBCOMMANDS.len() >= 11);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn review_44_extract_command_exe_bound_spoofing_authority_and_lnk_bounds() {
+    // 1. Unquoted Program Files command lines (with and without args) never truncate at spaces.
+    assert_eq!(
+        extract_command_exe(r"C:\Program Files\Mozilla Firefox\firefox.exe").as_deref(),
+        Some(r"C:\Program Files\Mozilla Firefox\firefox.exe")
+    );
+    assert_eq!(
+        extract_command_exe(r#"C:\Program Files (x86)\App\app.exe -- "%1""#).as_deref(),
+        Some(r"C:\Program Files (x86)\App\app.exe")
+    );
+    assert_eq!(
+        extract_command_exe(r"C:\Program Files\My.Exe.Tools\real.EXE /open").as_deref(),
+        Some(r"C:\Program Files\My.Exe.Tools\real.EXE")
+    );
+    assert_eq!(
+        extract_command_exe(r#""C:\Program Files\Google\Chrome\Application\chrome.exe" -- "%1""#).as_deref(),
+        Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    );
+
+    // 2. Private-mode exe-path spoofing is refused when bound.exe_path is known.
+    let bound_notepad = BoundTarget {
+        name: "Notepad".into(),
+        exe_path: r"C:\Windows\System32\notepad.exe".into(),
+        app_id: None,
+        is_registered_browser: false,
+    };
+    assert!(is_bound_target_app(r"c:/windows/system32/NOTEPAD.EXE", &bound_notepad));
+    assert!(!is_bound_target_app(r"C:\Temp\notepad.exe", &bound_notepad));
+    let spoof_catalog = vec![AppEntry {
+        path: r"C:\Temp\notepad.exe".into(),
+        exe_stem: "notepad".into(),
+        display_name: Some("Notepad".into()),
+        app_id: None,
+        reg_key: None,
+        source: AppSource::LocalAppDataPrograms,
+    }];
+    let folders = sample_folders();
+    assert_eq!(
+        plan_open(
+            "Notepad",
+            Mode::Background,
+            Some(&bound_notepad),
+            &folders,
+            &|_| false,
+            &spoof_catalog,
+        ),
+        Err(OpenError::OffTargetApp)
+    );
+    // Stem fallback applies ONLY when bound.exe_path is empty.
+    let bound_name_only = BoundTarget {
+        name: "Notepad".into(),
+        exe_path: String::new(),
+        app_id: None,
+        is_registered_browser: false,
+    };
+    assert!(is_bound_target_app(
+        r"C:\Windows\System32\notepad.exe",
+        &bound_name_only
+    ));
+
+    // 3. Non-bracketed `:` and dot-only hosts are rejected by link_url; bracketed IPv6 works.
+    for bad in [
+        "https://example.com:80:443",
+        "https://a:b:8080/x",
+        "https://.",
+        "https://..",
+        "https://...",
+        "https://.example.com",
+        "https://example..com",
+    ] {
+        assert!(
+            matches!(link_url(bad), Err(LinkError::InvalidUrl)),
+            "should reject {bad}"
+        );
+    }
+    assert_eq!(
+        link_url("https://[::1]:8080/ok").unwrap().as_deref(),
+        Some("https://[::1]:8080/ok")
+    );
+
+    // 4. LNK parser rejects info_size < 28 and handles ExtraData u32::MAX without overflow.
+    let mut bad_info = vec![0u8; 76 + 32];
+    bad_info[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+    bad_info[4..20].copy_from_slice(&[
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+    ]);
+    bad_info[20..24].copy_from_slice(&0x02u32.to_le_bytes()); // HasLinkInfo
+    bad_info[76..80].copy_from_slice(&12u32.to_le_bytes()); // info_size = 12 < 28
+    assert_eq!(parse_lnk_target(&bad_info), None);
+
+    let mut overflow_extra = vec![0u8; 76 + 8];
+    overflow_extra[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+    overflow_extra[4..20].copy_from_slice(&[
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+    ]);
+    overflow_extra[76..80].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(parse_lnk_target(&overflow_extra), None);
+}
+
+#[test]
+fn review_44_act_private_open_confinement_hold_chords_and_finite_cli_floats() {
+    let folders = sample_folders();
+    let catalog = sample_catalog();
+    let is_dir = |p: &str| p.eq_ignore_ascii_case(r"C:\Users\runneradmin\Downloads");
+
+    // 1. Private-mode `act --mode background --app Notepad` confines `open` to Notepad only.
+    let mut launched: Vec<String> = Vec::new();
+    let act_args = ActArgs {
+        mode: Mode::Background,
+        app: Some("Notepad".into()),
+        prefer_ax: true,
+        width: 1920,
+        height: 1080,
+        lines: vec![
+            r#"open "Chrome""#.into(),
+            r#"open "Downloads""#.into(),
+            r#"open "mailto:user@example.com""#.into(),
+            r#"open "https://example.com""#.into(),
+            r#"open "Notepad""#.into(),
+        ],
+    };
+    let (lines, ok) = run_act_lines(&act_args, &folders, &is_dir, &catalog, |a| {
+        launched.push(format!("{:?}", a.target));
+        Ok(Some("Notepad".into()))
+    });
+    assert!(!ok);
+    let joined = lines.join("\n");
+    assert!(lines[1].contains("off_target_app"), "{joined}");
+    assert!(lines[2].contains("off_target_app"), "{joined}");
+    assert!(lines[3].contains("off_target_app"), "{joined}");
+    assert!(lines[4].contains("off_target_app"), "{joined}");
+    assert!(lines[5].contains("ok"), "{joined}");
+    assert_eq!(launched.len(), 1);
+
+    // 2. `Line::Hold` checks refused_chord for both incremental session chords and bare app-only keys.
+    let hold_session = ActArgs {
+        mode: Mode::Background,
+        app: Some("Notepad".into()),
+        prefer_ax: true,
+        width: 1920,
+        height: 1080,
+        lines: vec!["hold ctrl".into(), "hold alt".into(), "hold delete".into()],
+    };
+    let (h_lines, h_ok) = run_act_lines(&hold_session, &folders, &is_dir, &catalog, |_| Ok(None));
+    assert!(!h_ok);
+    assert!(h_lines.iter().any(|l| l.contains(SESSION_CHORD_REFUSED)), "{h_lines:?}");
+
+    let hold_win = ActArgs {
+        mode: Mode::Background,
+        app: Some("Notepad".into()),
+        prefer_ax: true,
+        width: 1920,
+        height: 1080,
+        lines: vec!["hold win".into()],
+    };
+    let (w_lines, w_ok) = run_act_lines(&hold_win, &folders, &is_dir, &catalog, |_| Ok(None));
+    assert!(!w_ok);
+    assert!(
+        w_lines.iter().any(|l| l.contains(APP_ONLY_CHORD_REFUSED)),
+        "{w_lines:?}"
+    );
+
+    // 3. Non-finite / out-of-range float CLI options are rejected across all subcommands.
+    let sv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    for bad_argv in [
+        sv(&["connect", "--fps", "NaN"]),
+        sv(&["connect", "--fps", "inf"]),
+        sv(&["connect", "--fps", "0"]),
+        sv(&["connect", "--fps", "-2"]),
+        sv(&["connect", "--seconds", "NaN"]),
+        sv(&["connect", "--seconds", "inf"]),
+        sv(&["connect", "--seconds", "-1"]),
+        sv(&["ax", "--at", "NaN 10"]),
+        sv(&["ax", "--at", "10 inf"]),
+        sv(&["hit", "NaN", "10"]),
+        sv(&["hit", "10", "-inf"]),
+        sv(&["overlay-demo", "--seconds", "NaN"]),
+        sv(&["overlay-demo", "--seconds", "inf"]),
+        sv(&["overlay-demo", "--seconds", "-0.5"]),
+    ] {
+        assert!(
+            parse_subcommand(&bad_argv).is_err(),
+            "expected parse error for {bad_argv:?}"
+        );
+    }
 }

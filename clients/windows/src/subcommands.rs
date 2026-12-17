@@ -378,15 +378,23 @@ fn parse_connect(raw: &RawArgs) -> Result<Subcommand, String> {
     let confirmations = raw.option("confirmations").is_none_or(|c| c != "off");
     let fps = match raw.option("fps") {
         None => 4.0,
-        Some(v) => v.parse::<f64>().map_err(|_| format!("bad --fps '{v}'"))?,
+        Some(v) => {
+            let parsed = v.parse::<f64>().map_err(|_| format!("bad --fps '{v}'"))?;
+            if !parsed.is_finite() || parsed <= 0.0 {
+                return Err(format!("bad --fps '{v}' (must be finite and > 0)"));
+            }
+            parsed
+        }
     };
     let seconds = match raw.option("seconds").or_else(|| raw.option("once")) {
         None => 30,
-        Some(v) => v
-            .parse::<f64>()
-            .map_err(|_| format!("bad --seconds '{v}'"))?
-            .max(0.0)
-            .round() as u64,
+        Some(v) => {
+            let parsed = v.parse::<f64>().map_err(|_| format!("bad --seconds '{v}'"))?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                return Err(format!("bad --seconds '{v}' (must be finite and >= 0)"));
+            }
+            parsed.round() as u64
+        }
     };
     let tts = match raw.option("tts") {
         None | Some("off") => TtsChoice::Off,
@@ -473,6 +481,12 @@ fn parse_ax(raw: &RawArgs) -> Result<Subcommand, String> {
         };
         let x: f64 = xs.parse().map_err(|_| format!("bad X '{xs}'"))?;
         let y: f64 = ys.parse().map_err(|_| format!("bad Y '{ys}'"))?;
+        if !x.is_finite() {
+            return Err(format!("bad X '{xs}'"));
+        }
+        if !y.is_finite() {
+            return Err(format!("bad Y '{ys}'"));
+        }
         return Ok(Subcommand::Ax(AxArgs {
             query: AxQueryMode::At {
                 x,
@@ -547,6 +561,12 @@ fn parse_hit(raw: &RawArgs) -> Result<Subcommand, String> {
     let y: f64 = raw.positional[1]
         .parse()
         .map_err(|_| format!("bad Y '{}'", raw.positional[1]))?;
+    if !x.is_finite() {
+        return Err(format!("bad X '{}'", raw.positional[0]));
+    }
+    if !y.is_finite() {
+        return Err(format!("bad Y '{}'", raw.positional[1]));
+    }
     Ok(Subcommand::Hit(HitArgs {
         app: raw.app().map(str::to_string),
         x,
@@ -571,11 +591,16 @@ fn parse_overlay_demo(raw: &RawArgs) -> Result<Subcommand, String> {
     if !VALID_STATES.contains(&state.as_str()) {
         return Err(format!("unknown --state '{state}'"));
     }
-    let seconds = raw
-        .option("seconds")
-        .map(|s| s.parse::<f64>().map_err(|_| format!("bad --seconds '{s}'")))
-        .transpose()?
-        .unwrap_or(8.0);
+    let seconds = match raw.option("seconds") {
+        None => 8.0,
+        Some(s) => {
+            let parsed = s.parse::<f64>().map_err(|_| format!("bad --seconds '{s}'"))?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                return Err(format!("bad --seconds '{s}' (must be finite and >= 0)"));
+            }
+            parsed
+        }
+    };
     let theme = raw.option("theme").unwrap_or("light").to_ascii_lowercase();
     if !matches!(theme.as_str(), "light" | "dark") {
         return Err(format!("unknown --theme '{theme}' (light|dark)"));
@@ -684,6 +709,22 @@ pub fn run_act_lines(
     )];
     let mut held = Held::default();
     let mut all_ok = true;
+    let bound_target = args.app.as_ref().map(|app_name| {
+        let exe_path = match open_target::resolve_app(app_name, catalog) {
+            Ok(open_target::OpenTarget::App { path, .. }) => path,
+            _ => String::new(),
+        };
+        #[cfg(windows)]
+        let is_browser = !exe_path.is_empty() && crate::win::open::is_registered_browser(&exe_path);
+        #[cfg(not(windows))]
+        let is_browser = false;
+        open_target::BoundTarget {
+            name: app_name.clone(),
+            exe_path,
+            app_id: None,
+            is_registered_browser: is_browser,
+        }
+    });
 
     for raw_line in &args.lines {
         let trimmed = raw_line.trim();
@@ -715,26 +756,45 @@ pub fn run_act_lines(
             continue;
         }
         if args.mode != Mode::DryRun && args.mode != Mode::Guide {
-            if let Line::Press { keys } = &parsed {
-                let mut combined: Vec<String> = held.keys().to_vec();
-                combined.extend(keys.iter().cloned());
-                if let Some(why) = hooks::refused_chord(&combined, args.app.is_some() || args.mode == Mode::Background)
-                {
-                    out.push(format!("  FAIL {raw_line}  via=none error={why}"));
-                    all_ok = false;
-                    continue;
+            let private = args.app.is_some() || args.mode == Mode::Background;
+            match &parsed {
+                Line::Press { keys } => {
+                    let mut combined: Vec<String> = held.keys().to_vec();
+                    combined.extend(keys.iter().cloned());
+                    if let Some(why) = hooks::refused_chord(&combined, private) {
+                        out.push(format!("  FAIL {raw_line}  via=none error={why}"));
+                        all_ok = false;
+                        continue;
+                    }
                 }
-            }
-            if let Line::Type { .. } = &parsed
-                && let Some(why) = hooks::modified_type_refused(held.keys())
-            {
-                out.push(format!("  FAIL {raw_line}  via=none error={why}"));
-                all_ok = false;
-                continue;
+                Line::Hold { key } => {
+                    let mut combined: Vec<String> = held.keys().to_vec();
+                    combined.push(key.clone());
+                    if let Some(why) = hooks::refused_chord(&combined, private) {
+                        out.push(format!("  FAIL {raw_line}  via=none error={why}"));
+                        all_ok = false;
+                        continue;
+                    }
+                }
+                Line::Type { .. } => {
+                    if let Some(why) = hooks::modified_type_refused(held.keys()) {
+                        out.push(format!("  FAIL {raw_line}  via=none error={why}"));
+                        all_ok = false;
+                        continue;
+                    }
+                }
+                _ => {}
             }
         }
         if let Line::Open { target } = &parsed {
-            match open_target::plan_open(target, args.mode, None, known, is_plain_folder, catalog) {
+            match open_target::plan_open(
+                target,
+                args.mode,
+                bound_target.as_ref(),
+                known,
+                is_plain_folder,
+                catalog,
+            ) {
                 Ok(OpenPlan::DryRun { kind, .. }) => {
                     out.push(format!("  ok   {raw_line}  via=dry-run open={kind}"));
                 }
@@ -1611,14 +1671,17 @@ fn execute_connect_drive(a: &ConnectArgs) -> i32 {
             recipients.extend(disclosure::brain_recipient(&a.brain));
             gate.check(&recipients, &mut |line| println!("{line}"))?;
         }
-        let sent = client.capture_once()?;
-        for line in runner::log_lines("capture", client.log.drain(..)) {
-            println!("{line}");
-        }
-        if !sent {
-            println!("first capture sent no frame");
+        if !a.no_capture {
+            let sent = client.capture_once()?;
+            for line in runner::log_lines("capture", client.log.drain(..)) {
+                println!("{line}");
+            }
+            if !sent {
+                println!("first capture sent no frame");
+            }
         }
         client.send_text(text)?;
+        let frame_interval = Duration::from_secs_f64((1.0 / a.fps).clamp(0.05, 60.0));
         let deadline = Instant::now() + Duration::from_secs(a.seconds);
         let mut last_frame = Instant::now();
         let mut outcome: Result<(), String> = Err(DRIVE_TASK_TIMEOUT.into());
@@ -1628,8 +1691,13 @@ fn execute_connect_drive(a: &ConnectArgs) -> i32 {
                 outcome = Err("stopped: Esc pressed twice".into());
                 break;
             }
-            if let Some(BrainEvent::TaskUpdated(t)) = client.pump(Duration::from_millis(100))? {
-                match t.state.as_str() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait = remaining.min(frame_interval).min(Duration::from_millis(100));
+            match client.pump(wait)? {
+                Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
                     "done" => {
                         outcome = Ok(());
                         break;
@@ -1639,9 +1707,18 @@ fn execute_connect_drive(a: &ConnectArgs) -> i32 {
                         break;
                     }
                     _ => {}
+                },
+                Some(BrainEvent::Error(e)) => {
+                    outcome = Err(if e.message.is_empty() {
+                        format!("brain error: {}", e.code)
+                    } else {
+                        e.message
+                    });
+                    break;
                 }
+                _ => {}
             }
-            if last_frame.elapsed() >= Duration::from_secs(1) {
+            if !a.no_capture && last_frame.elapsed() >= frame_interval {
                 client.capture_once()?;
                 last_frame = Instant::now();
             }
@@ -2190,6 +2267,30 @@ fn execute_elements(a: &ElementsArgs) -> i32 {
     }
 }
 
+#[cfg(windows)]
+fn window_alpha(hwnd: isize) -> u8 {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongW, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+    let h = HWND(hwnd as *mut std::ffi::c_void);
+    // SAFETY: read-only Win32 window style and layered attribute queries.
+    unsafe {
+        let ex = GetWindowLongW(h, GWL_EXSTYLE);
+        if (ex as u32 & WS_EX_LAYERED.0) != 0 {
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+            {
+                return alpha;
+            }
+        }
+    }
+    255
+}
+
 fn execute_hit(a: &HitArgs) -> i32 {
     #[cfg(windows)]
     {
@@ -2216,7 +2317,7 @@ fn execute_hit(a: &HitArgs) -> i32 {
                     visible: w.visible,
                     cloaked: w.cloaked,
                     iconic: w.iconic,
-                    alpha: 255,
+                    alpha: window_alpha(w.hwnd),
                     owner_name,
                 }
             })

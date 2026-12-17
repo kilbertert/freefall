@@ -15,12 +15,14 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
@@ -244,19 +246,10 @@ fn expand_env_vars(input: &str) -> String {
     out
 }
 
-/// Extract the executable path from a Windows command line (quoted or unquoted).
+/// Extract the executable path from a Windows command line (quoted or unquoted),
+/// delegating to the pure OS-neutral parser in [`open_target::extract_command_exe`].
 fn extract_command_exe(cmd: &str) -> Option<String> {
-    let s = cmd.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let exe = if let Some(rest) = s.strip_prefix('"') {
-        let end = rest.find('"')?;
-        &rest[..end]
-    } else {
-        s.split_whitespace().next()?
-    };
-    (!exe.is_empty()).then(|| open_target::normalize_folder_path(exe))
+    open_target::extract_command_exe(cmd)
 }
 
 fn exe_stem_of(path: &str) -> String {
@@ -554,9 +547,40 @@ pub fn launch(target: &OpenTarget, show: ShowWindow) -> Result<Option<String>, S
     Ok(opened_app)
 }
 
+/// Scoped COM initializer for WIC decoding on any thread (including worker threads
+/// where `win::init()` has not been called). Calls `CoUninitialize()` on drop ONLY
+/// when this guard succeeded with `S_OK` or `S_FALSE`; tolerates `RPC_E_CHANGED_MODE`
+/// on already-initialized STA threads without uninitializing.
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> Result<Self, String> {
+        // SAFETY: initializes COM on the calling thread; paired with Drop::drop.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self(false))
+        } else {
+            Err(format!("copy_failed: COM init: {hr:?}"))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: paired with S_OK/S_FALSE from CoInitializeEx on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Decode PNG bytes to packed BGRA via WIC so we can write both `"PNG"` and `CF_DIB` to clipboard.
 fn decode_png_to_bgra(png: &[u8]) -> Result<Bgra, String> {
-    // SAFETY: COM is initialized; WIC decodes memory buffer into packed 32bpp BGRA.
+    // Declare `_com` first so all WIC COM interfaces drop BEFORE CoUninitialize().
+    let _com = ComGuard::init()?;
+    // SAFETY: COM is initialized on this thread; WIC decodes memory buffer into packed 32bpp BGRA.
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("copy_failed: WIC factory: {e}"))?;
@@ -648,7 +672,19 @@ pub fn write_clipboard_png(png: &[u8]) -> Result<(), String> {
     // SAFETY: standard Win32 clipboard sequence; ClipboardGuard guarantees CloseClipboard.
     unsafe {
         let png_fmt = RegisterClipboardFormatW(PCWSTR(png_fmt_name.as_ptr()));
-        OpenClipboard(None).map_err(|_| "copy_failed".to_string())?;
+        let mut opened = false;
+        for attempt in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if !opened {
+            return Err("copy_failed".into());
+        }
         let _guard = ClipboardGuard;
         EmptyClipboard().map_err(|_| "copy_failed".to_string())?;
         let mut wrote = false;
