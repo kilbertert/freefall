@@ -850,58 +850,8 @@ pub fn create_private_dir(dir: &Path) -> Result<(), String> {
 /// `Administrators`, inheritance disabled) matching Python `_win32.set_private_dacl`.
 #[cfg(windows)]
 pub fn tighten_windows_private_dir(dir: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let sys_root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let sys32 = sys_root.join("System32");
-    let whoami = sys32.join("whoami.exe");
-    let icacls = sys32.join("icacls.exe");
-
-    let out = Command::new(&whoami)
-        .args(["/user", "/fo", "csv", "/nh"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("cannot query current user SID via whoami: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("whoami /user exited with {}", out.status));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let sid = stdout
-        .lines()
-        .find_map(|line| {
-            let trimmed = line.trim();
-            let last_col = trimmed.rsplit(',').next()?.trim().trim_matches('"');
-            last_col.starts_with("S-1-").then(|| last_col.to_string())
-        })
-        .ok_or_else(|| "could not parse current user SID from whoami".to_string())?;
-
-    let user_grant = format!("*{sid}:(OI)(CI)F");
-    let status = Command::new(&icacls)
-        .arg(dir)
-        .args([
-            "/inheritance:r",
-            "/grant:r",
-            &user_grant,
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("cannot tighten ACL on {} via icacls: {e}", dir.display()))?;
-    if !status.success() {
-        return Err(format!("icacls failed on {} with {}", dir.display(), status));
-    }
-    Ok(())
+    freefall_client_core::consent::set_windows_private_dacl(dir)
+        .map_err(|e| format!("cannot set protected private DACL on {}: {e}", dir.display()))
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);

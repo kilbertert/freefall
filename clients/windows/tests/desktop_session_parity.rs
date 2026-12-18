@@ -991,15 +991,26 @@ fn auto_start_managed_brain_with_options_and_clean_teardown() {
         return;
     };
 
-    // On Windows, verify Rust's `create_private_dir` produces a directory that
-    // Python `_win32.ensure_private_dir` accepts, and tighten any pre-existing
-    // `~/.freefall` left over from earlier un-isolated runs on the runner.
+    // On Windows, verify Rust's `create_private_dir` & `tighten_windows_private_dir`
+    // wipe even explicit non-owner ACEs (Everyone) and satisfy Python `_win32.ensure_private_dir`.
     #[cfg(windows)]
     {
         use freefall_windows::state::json;
         let probe_dir = std::env::temp_dir().join(format!("freefall-acl-probe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&probe_dir);
         json::create_private_dir(&probe_dir).expect("create_private_dir must succeed on Windows");
+        let poison = Command::new(&python)
+            .args([
+                "-I",
+                "-c",
+                "import pathlib, sys; from freefall import _win32; _win32.grant_sid_access(pathlib.Path(sys.argv[1]), _win32.SID_EVERYONE, _win32.FILE_ALL_ACCESS)",
+            ])
+            .arg(&probe_dir)
+            .output()
+            .expect("spawn python to add explicit Everyone ACE");
+        assert!(poison.status.success(), "grant_sid_access failed");
+        json::tighten_windows_private_dir(&probe_dir)
+            .expect("tighten_windows_private_dir must wipe explicit Everyone ACE");
         let check = Command::new(&python)
             .args([
                 "-I",
@@ -1012,7 +1023,7 @@ fn auto_start_managed_brain_with_options_and_clean_teardown() {
         let _ = std::fs::remove_dir_all(&probe_dir);
         assert!(
             check.status.success(),
-            "Rust create_private_dir must satisfy Python _win32.ensure_private_dir: {}",
+            "Rust tighten_windows_private_dir must satisfy Python _win32.ensure_private_dir: {}",
             String::from_utf8_lossy(&check.stderr)
         );
 

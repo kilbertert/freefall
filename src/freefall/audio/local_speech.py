@@ -264,7 +264,9 @@ def install(
     model = MODELS[spec]
     folder = model_dir(spec)
     try:
-        folder.mkdir(parents=True, exist_ok=True)
+        from .. import _win32
+
+        _win32.mkdir_private(folder)
     except OSError as exc:
         raise LocalSpeechError(f"Cannot create the speech model folder: {exc.strerror or exc}") from exc
     total = sum(size for _, size, _ in model.files.values())
