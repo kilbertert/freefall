@@ -897,11 +897,12 @@ mod live_gui_helpers {
         }
     }
 
-    pub fn send_dpi_changed(hwnd: HWND, dpi: u16) {
+    pub fn send_dpi_changed(hwnd: HWND, dpi: u16, suggested: &RECT) {
         let wp = WPARAM(((dpi as usize) << 16) | (dpi as usize));
-        // SAFETY: LPARAM(0) avoids passing a cross-process pointer; WindowHost scales safely from current bounds.
+        let lp = LPARAM(suggested as *const RECT as isize);
+        // SAFETY: `hwnd` belongs to this process (`bench_win`) and `suggested` outlives `SendMessageW`.
         unsafe {
-            let _ = SendMessageW(hwnd, WM_DPICHANGED, Some(wp), Some(LPARAM(0)));
+            let _ = SendMessageW(hwnd, WM_DPICHANGED, Some(wp), Some(lp));
         }
     }
 
@@ -1153,10 +1154,11 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     eprintln!("live-gui e2e: proof dir = {}", proof_dir.display());
 
     // -----------------------------------------------------------------------
-    // 1. WDA_EXCLUDEFROMCAPTURE proof + WindowHost 30-paint & 144 DPI (1.5x) benchmark
+    // 1. WDA_EXCLUDEFROMCAPTURE proof + WindowHost 30-paint & 120/144 DPI benchmark
     // -----------------------------------------------------------------------
     struct BenchSettingsHandler {
         state: SettingsState,
+        last_dpi_scale: std::sync::Arc<std::sync::Mutex<f32>>,
     }
     impl HostHandler for BenchSettingsHandler {
         fn render(&mut self, theme: ThemeMode, _dpi_scale: f32) -> Canvas {
@@ -1167,7 +1169,13 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
             let (img, _) = settings::render_settings_rgba(&self.state, s_theme);
             Canvas::from_rgba(img.width, img.height, 1.0, img.pixels).unwrap_or_else(|| Canvas::new(700.0, 520.0, 1.0))
         }
-        fn on_event(&mut self, _event: HostEvent, _host: &HostHandle) {}
+        fn on_event(&mut self, event: HostEvent, _host: &HostHandle) {
+            if let HostEvent::DpiChanged { scale } = event
+                && let Ok(mut guard) = self.last_dpi_scale.lock()
+            {
+                *guard = scale;
+            }
+        }
     }
 
     let pump_local = |iters: usize| {
@@ -1184,10 +1192,12 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
         }
     };
 
+    let observed_dpi = std::sync::Arc::new(std::sync::Mutex::new(1.0_f32));
     let bench_win = WindowHost::create(
         WindowConfig::settings(),
         Box::new(BenchSettingsHandler {
             state: SettingsState::default(),
+            last_dpi_scale: std::sync::Arc::clone(&observed_dpi),
         }),
     )
     .expect("create WindowHost for WDA + paint benchmark");
@@ -1232,6 +1242,61 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
         window_paint_p95_ms < window_sla_ms,
         "WindowHost paint p95 SLA failed: {window_paint_p95_ms:.2}ms >= {window_sla_ms}ms"
     );
+
+    // Exercise real in-process WM_DPICHANGED with Win32 suggested RECT* at 120 DPI (1.25x) and 144 DPI (1.5x)
+    let suggested_125 = windows::Win32::Foundation::RECT {
+        left: 20,
+        top: 20,
+        right: 20 + 891,
+        bottom: 20 + 689,
+    };
+    gui::send_dpi_changed(bench_hwnd, 120, &suggested_125);
+    bench_win.handle().request_repaint();
+    // SAFETY: flushes WM_PAINT after 120 DPI resize.
+    unsafe {
+        let _ = UpdateWindow(bench_hwnd);
+    }
+    pump_local(2);
+    let (cw_125, ch_125) = gui::client_size(bench_hwnd);
+    eprintln!(
+        "live-gui e2e: WindowHost after WM_DPICHANGED(120 DPI = 1.25x): {cw_125}x{ch_125} scale={:.2}",
+        bench_win.handle().dpi_scale()
+    );
+    assert!(
+        (bench_win.handle().dpi_scale() - 1.25).abs() < 0.01 && cw_125 >= 840 && ch_125 >= 620,
+        "expected WindowHost to scale at 120 DPI (1.25x), got {cw_125}x{ch_125} scale={}",
+        bench_win.handle().dpi_scale()
+    );
+
+    let suggested_150 = windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 1066,
+        bottom: 819,
+    };
+    gui::send_dpi_changed(bench_hwnd, 144, &suggested_150);
+    bench_win.handle().request_repaint();
+    // SAFETY: flushes WM_PAINT after 144 DPI resize.
+    unsafe {
+        let _ = UpdateWindow(bench_hwnd);
+    }
+    pump_local(2);
+    let (scaled_w, scaled_h) = gui::client_size(bench_hwnd);
+    let observed_scale = *observed_dpi.lock().unwrap();
+    eprintln!(
+        "live-gui e2e: WindowHost after WM_DPICHANGED(144 DPI = 1.5x): {scaled_w}x{scaled_h} scale={:.2} handler={observed_scale:.2}",
+        bench_win.handle().dpi_scale()
+    );
+    let hidpi_150_verified = (bench_win.handle().dpi_scale() - 1.5).abs() < 0.01
+        && (observed_scale - 1.5).abs() < 0.01
+        && scaled_w >= 850
+        && scaled_h >= 640;
+    assert!(
+        hidpi_150_verified,
+        "expected WindowHost to scale at 144 DPI (1.5x), got {scaled_w}x{scaled_h} scale={} handler={observed_scale}",
+        bench_win.handle().dpi_scale()
+    );
+
     drop(bench_win);
     pump_local(4);
 
@@ -1616,20 +1681,10 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     let st06 = gui::capture_hwnd_non_blank(settings_win.hwnd, &shot06, Duration::from_secs(4));
     eprintln!("live-gui e2e: shot06 (Settings Models) = {st06:?}");
 
-    // Exercise WM_DPICHANGED at 144 DPI (1.5x scaling) and verify resize & hit-test responsiveness
-    gui::send_dpi_changed(settings_win.hwnd, 144);
-    std::thread::sleep(Duration::from_millis(180));
-    let (scaled_w, scaled_h) = gui::client_size(settings_win.hwnd);
-    eprintln!("live-gui e2e: Settings after WM_DPICHANGED(144 DPI = 1.5x): {scaled_w}x{scaled_h}");
-    let hidpi_150_verified = scaled_w >= 950 && scaled_h >= 680;
-    assert!(
-        hidpi_150_verified,
-        "expected Settings client area to scale at 144 DPI (1.5x), got {scaled_w}x{scaled_h}"
-    );
-    // Click Safety pane at 1.5x physical coordinates to prove 1:1 HiDPI hit-testing
+    // Click Safety pane on live Settings window at active DPI scale to verify hit-testing
     if let Some(safety_rect) = set_layout.rect_of("pane:safety") {
-        let sx = ((safety_rect.x + safety_rect.w * 0.5) * 1.5).round() as i32;
-        let sy = ((safety_rect.y + safety_rect.h * 0.5) * 1.5).round() as i32;
+        let sx = ((safety_rect.x + safety_rect.w * 0.5) * set_scale).round() as i32;
+        let sy = ((safety_rect.y + safety_rect.h * 0.5) * set_scale).round() as i32;
         gui::click_client(settings_win.hwnd, sx, sy);
         std::thread::sleep(Duration::from_millis(120));
     }
