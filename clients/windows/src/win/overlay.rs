@@ -28,6 +28,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -53,21 +54,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UnhookWindowsHookEx, UpdateLayeredWindow,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WH_KEYBOARD_LL, WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::hooks::{self, Pumped};
 use crate::overlay::flight::{DisplayLayout, DisplayMonitor, PhysicalMonitor};
 use crate::overlay::model::{
-    BuddyModel, ConfirmKeyOutcome, ConfirmSource, InjectedInput, OverlayInputKind, OverlayLayerKind, OwnWindows,
-    PillHit, PillLayout, drops_injected, exclude_from_capture_for_layer, live_injected_reason, monotonic_now,
-    should_exclude_from_capture,
+    BuddyModel, ConfirmKeyOutcome, ConfirmReply, ConfirmSource, InjectedInput, OverlayInputKind, OverlayLayerKind,
+    OwnWindows, PillHit, PillLayout, drops_injected, exclude_from_capture_for_layer, live_injected_reason,
+    monotonic_now, should_exclude_from_capture,
 };
-use crate::overlay::render::{Canvas, measure_text, render_overlay_frame};
-use crate::overlay::theme::{AccessibilitySettings, ColorScheme};
-use crate::overlay::{Point, Rect};
+pub use crate::overlay::render::OverlayPerfSnapshot;
+use crate::overlay::render::{
+    Canvas, DIRTY_RECT_PAD, LatencyTracker, compute_dirty_rect, is_overlay_animating, measure_text,
+    render_overlay_frame, union_dirty_rects, visual_signature,
+};
+use crate::overlay::theme::{AccessibilitySettings, BuddyState, ColorScheme};
+use crate::overlay::{Point, Rect, Size};
+
+/// Callback invoked when a confirmation pill is answered (approved or declined).
+pub type OnConfirmCallback = Arc<dyn Fn(String, bool) + Send + Sync>;
 
 const OVERLAY_CLASS: PCWSTR = w!("FreefallBuddyOverlayWindow");
 const TIMER_ID: usize = 1;
@@ -248,6 +256,7 @@ fn enumerate_display_layout() -> DisplayLayout {
 struct EscHookContext {
     model: Arc<Mutex<BuddyModel>>,
     layout: Arc<Mutex<DisplayLayout>>,
+    on_confirm: Option<OnConfirmCallback>,
 }
 
 thread_local! {
@@ -260,13 +269,11 @@ unsafe extern "system" fn confirm_esc_hook_proc(code: i32, wparam: WPARAM, lpara
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let vk = k.vkCode;
         let extra = k.dwExtraInfo;
-        ESC_HOOK_CTX.with(|cell| {
+        let pending: Option<(OnConfirmCallback, Vec<ConfirmReply>)> = ESC_HOOK_CTX.with(|cell| {
             let Ok(guard) = cell.try_borrow() else {
-                return;
+                return None;
             };
-            let Some(ctx) = guard.as_ref() else {
-                return;
-            };
+            let ctx = guard.as_ref()?;
             let mut pt = POINT::default();
             // SAFETY: plain cursor position read.
             let _ = unsafe { GetCursorPos(&mut pt) };
@@ -277,8 +284,20 @@ unsafe extern "system" fn confirm_esc_hook_proc(code: i32, wparam: WPARAM, lpara
                 .unwrap_or(Point::ZERO);
             if let Ok(mut model) = ctx.model.try_lock() {
                 let _ = model.handle_confirm_key(vk, extra, monotonic_now(), pointer);
+                if let Some(cb) = ctx.on_confirm.clone() {
+                    let replies = model.drain_confirm_replies();
+                    if !replies.is_empty() {
+                        return Some((cb, replies));
+                    }
+                }
             }
+            None
         });
+        if let Some((cb, replies)) = pending {
+            for r in replies {
+                cb(r.id, r.approved);
+            }
+        }
     }
     // SAFETY: always pass the event on so Esc-twice KillSwitch & user apps keep receiving keys.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -379,6 +398,8 @@ struct MonitorWindow {
     canvas: Canvas,
     transparent: bool,
     last_pill_layout: Option<PillLayout>,
+    last_dirty_rect: Option<Rect>,
+    first_frame: bool,
     tracking_mouse_leave: bool,
 }
 
@@ -389,6 +410,7 @@ struct PresentCommand {
     size: SIZE,
     dc: HDC,
     toggle_transparent: Option<bool>,
+    present_pixels: bool,
 }
 
 struct HostState {
@@ -398,6 +420,13 @@ struct HostState {
     layout: Arc<Mutex<DisplayLayout>>,
     primary_hwnd: Arc<AtomicIsize>,
     on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_confirm: Option<OnConfirmCallback>,
+    perf: Arc<Mutex<LatencyTracker>>,
+    cached_a11y: AccessibilitySettings,
+    cached_scheme: ColorScheme,
+    last_visual_sig: Option<u64>,
+    last_cursor: Option<Point>,
+    force_full_render: bool,
     windows: Vec<MonitorWindow>,
     esc_hook: Option<HHOOK>,
     hidden: bool,
@@ -411,7 +440,7 @@ impl HostState {
             .lock()
             .ok()
             .and_then(|c| c.scheme_override)
-            .unwrap_or_else(read_color_scheme)
+            .unwrap_or(self.cached_scheme)
     }
 
     fn current_config(&self) -> OverlayConfig {
@@ -530,83 +559,182 @@ fn sync_confirm_esc_hook(host: &Rc<RefCell<HostState>>, need_hook: bool) {
 }
 
 /// Execute one 60 Hz frame step without holding any `RefCell` borrow across Win32 dispatch calls.
+///
+/// Uses cached accessibility/theme state (refreshed only on `WM_SETTINGCHANGE`),
+/// skips rasterization & `UpdateLayeredWindow` completely when idle, and clears/copies
+/// only the padded dirty-rect union during animation.
 fn run_tick(host: &Rc<RefCell<HostState>>) {
     let now = monotonic_now();
-    let a11y = read_accessibility();
 
-    // Phase 1: borrow `HostState`, step model, render every monitor's DIB, and collect Win32 commands.
-    let (commands, need_esc_hook) = {
+    // Phase 1: borrow `HostState`, advance model, skip if idle or dirty-rect render, and collect Win32 commands.
+    let (commands, need_esc_hook, confirm_cb, confirm_replies) = {
         let Ok(mut h) = host.try_borrow_mut() else {
             return;
         };
         if h.hidden || h.shutting_down {
             return;
         }
+        let a11y = h.cached_a11y;
         let scheme = h.current_scheme();
         let pointer = h.cursor_logical();
+        let cursor_unchanged = h.last_cursor.is_some_and(|prev| prev.distance(pointer) <= 0.25);
+        h.last_cursor = Some(pointer);
 
+        let over_confirm_prev = h.windows.iter().any(|w| {
+            matches!(
+                w.last_pill_layout,
+                Some(PillLayout::Confirm { frame, .. }) if frame.inset_by(-2.0, -2.0).contains(pointer)
+            )
+        });
+
+        let model_arc = Arc::clone(&h.model);
+        let perf_arc = Arc::clone(&h.perf);
+        let confirm_cb = h.on_confirm.clone();
         let mut active_pill: Option<PillLayout> = None;
         let has_confirm;
-        let model_arc = Arc::clone(&h.model);
+        let confirm_replies: Vec<ConfirmReply>;
+        let mut cmds = Vec::with_capacity(h.windows.len());
+
         {
             let Ok(mut model) = model_arc.lock() else {
                 return;
             };
             model.reduce_motion = a11y.reduce_motion;
+            model.hover_confirm(over_confirm_prev, now);
             model.advance(pointer, now);
-            for w in &mut h.windows {
-                w.canvas.clear();
-                let layout = render_overlay_frame(&mut w.canvas, &model, w.monitor.logical.origin(), scheme, a11y);
-                w.last_pill_layout = layout;
-                if layout.is_some() {
-                    active_pill = layout;
+            confirm_replies = if confirm_cb.is_some() {
+                model.drain_confirm_replies()
+            } else {
+                Vec::new()
+            };
+
+            let sig = visual_signature(&model, scheme, a11y);
+            let animating = is_overlay_animating(&model, a11y);
+            let any_first_frame = h.windows.iter().any(|w| w.first_frame);
+            let cursor_inert = cursor_unchanged
+                || !model.follow_pointer
+                || !model.visible
+                || matches!(model.state, BuddyState::Working | BuddyState::Waiting);
+            let skip_idle = !h.force_full_render
+                && !any_first_frame
+                && h.last_visual_sig == Some(sig)
+                && !animating
+                && cursor_inert;
+
+            if skip_idle {
+                if let Ok(mut perf) = perf_arc.lock() {
+                    perf.record_skipped_idle();
                 }
+                has_confirm = model.confirm.is_some();
+                for w in &mut h.windows {
+                    let over_here = w
+                        .last_pill_layout
+                        .is_some_and(|l| l.frame().inset_by(-2.0, -2.0).contains(pointer));
+                    let want_transparent = !over_here;
+                    let toggle = (w.transparent != want_transparent).then_some(want_transparent);
+                    w.transparent = want_transparent;
+                    if toggle.is_some() {
+                        cmds.push(PresentCommand {
+                            hwnd: w.hwnd,
+                            dst: POINT {
+                                x: w.monitor.physical.left,
+                                y: w.monitor.physical.top,
+                            },
+                            size: SIZE {
+                                cx: w.surface.width as i32,
+                                cy: w.surface.height as i32,
+                            },
+                            dc: w.surface.dc,
+                            toggle_transparent: toggle,
+                            present_pixels: false,
+                        });
+                    }
+                }
+            } else {
+                let t0 = Instant::now();
+                let force_full = h.force_full_render;
+                for w in &mut h.windows {
+                    let monitor_origin = w.monitor.logical.origin();
+                    let monitor_size = Size::new(w.canvas.logical_width, w.canvas.logical_height);
+                    let new_dirty = compute_dirty_rect(&model, monitor_origin, monitor_size);
+                    let (layout, present_pixels) = if force_full || w.first_frame {
+                        w.canvas.clear();
+                        let layout = render_overlay_frame(&mut w.canvas, &model, monitor_origin, scheme, a11y);
+                        w.canvas.write_premul_bgra_into(w.surface.pixels_mut());
+                        w.first_frame = false;
+                        (layout, true)
+                    } else if let Some(dirty) = union_dirty_rects(w.last_dirty_rect, new_dirty, DIRTY_RECT_PAD) {
+                        w.canvas.clear_rect(dirty);
+                        let layout = render_overlay_frame(&mut w.canvas, &model, monitor_origin, scheme, a11y);
+                        w.canvas.write_premul_bgra_rect_into(w.surface.pixels_mut(), dirty);
+                        (layout, true)
+                    } else {
+                        (None, false)
+                    };
+                    w.last_dirty_rect = new_dirty;
+                    w.last_pill_layout = layout;
+                    if layout.is_some() {
+                        active_pill = layout;
+                    }
+                    let over_here = w
+                        .last_pill_layout
+                        .is_some_and(|l| l.frame().inset_by(-2.0, -2.0).contains(pointer));
+                    let want_transparent = !over_here;
+                    let toggle = (w.transparent != want_transparent).then_some(want_transparent);
+                    w.transparent = want_transparent;
+                    if present_pixels || toggle.is_some() {
+                        cmds.push(PresentCommand {
+                            hwnd: w.hwnd,
+                            dst: POINT {
+                                x: w.monitor.physical.left,
+                                y: w.monitor.physical.top,
+                            },
+                            size: SIZE {
+                                cx: w.surface.width as i32,
+                                cy: w.surface.height as i32,
+                            },
+                            dc: w.surface.dc,
+                            toggle_transparent: toggle,
+                            present_pixels,
+                        });
+                    }
+                }
+                model.pill_rect = active_pill.map(PillLayout::frame);
+                // Keep hover-pause accurate even when a pill newly appears beneath a stationary cursor.
+                let over_confirm = matches!(
+                    active_pill,
+                    Some(PillLayout::Confirm { frame, .. }) if frame.inset_by(-2.0, -2.0).contains(pointer)
+                );
+                model.hover_confirm(over_confirm, now);
+                has_confirm = model.confirm.is_some();
+
+                h.last_visual_sig = Some(sig);
+                h.force_full_render = false;
+
+                let dur_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                if let Ok(mut perf) = perf_arc.lock() {
+                    perf.record_rendered(dur_us);
+                }
+
+                // Publish pill hit rect in physical virtual-screen pixels for Win32 click-stack parity.
+                let physical_pill = active_pill.map(|l| {
+                    h.layout
+                        .lock()
+                        .map(|dl| dl.logical_rect_to_physical(l.frame()))
+                        .unwrap_or_else(|_| l.frame())
+                });
+                OwnWindows::shared().set_pill_rect(physical_pill);
             }
-            model.pill_rect = active_pill.map(PillLayout::frame);
-            // Keep hover-pause accurate even when the pill appears beneath a stationary cursor.
-            let over_confirm = matches!(
-                active_pill,
-                Some(PillLayout::Confirm { frame, .. }) if frame.inset_by(-2.0, -2.0).contains(pointer)
-            );
-            model.hover_confirm(over_confirm, now);
-            has_confirm = model.confirm.is_some();
         }
-
-        // Publish pill hit rect in physical virtual-screen pixels for Win32 click-stack parity.
-        let physical_pill = active_pill.map(|l| {
-            h.layout
-                .lock()
-                .map(|dl| dl.logical_rect_to_physical(l.frame()))
-                .unwrap_or_else(|_| l.frame())
-        });
-        OwnWindows::shared().set_pill_rect(physical_pill);
-
-        let mut cmds = Vec::with_capacity(h.windows.len());
-        for w in &mut h.windows {
-            let over_here = w
-                .last_pill_layout
-                .is_some_and(|l| l.frame().inset_by(-2.0, -2.0).contains(pointer));
-            let want_transparent = !over_here;
-            let toggle = (w.transparent != want_transparent).then_some(want_transparent);
-            w.transparent = want_transparent;
-            w.canvas.write_premul_bgra_into(w.surface.pixels_mut());
-            cmds.push(PresentCommand {
-                hwnd: w.hwnd,
-                dst: POINT {
-                    x: w.monitor.physical.left,
-                    y: w.monitor.physical.top,
-                },
-                size: SIZE {
-                    cx: w.surface.width as i32,
-                    cy: w.surface.height as i32,
-                },
-                dc: w.surface.dc,
-                toggle_transparent: toggle,
-            });
-        }
-        (cmds, has_confirm)
+        (cmds, has_confirm, confirm_cb, confirm_replies)
     };
-    // `RefMut<HostState>` is now DROPPED before any Win32 call that may dispatch messages.
+    // `RefMut<HostState>` and `MutexGuard<BuddyModel>` are now DROPPED before any callback or Win32 dispatch.
+
+    if let Some(cb) = confirm_cb {
+        for r in confirm_replies {
+            cb(r.id, r.approved);
+        }
+    }
 
     sync_confirm_esc_hook(host, need_esc_hook);
 
@@ -614,7 +742,9 @@ fn run_tick(host: &Rc<RefCell<HostState>>) {
         if let Some(transparent) = cmd.toggle_transparent {
             apply_transparent_style(cmd.hwnd, transparent);
         }
-        present_layered(cmd);
+        if cmd.present_pixels {
+            present_layered(cmd);
+        }
     }
 }
 
@@ -666,6 +796,8 @@ fn create_monitor_windows(host: &Rc<RefCell<HostState>>) -> Result<HWND, String>
             canvas: Canvas::with_physical_size(m.physical.width, m.physical.height, m.physical.scale),
             transparent: true,
             last_pill_layout: None,
+            last_dirty_rect: None,
+            first_frame: true,
             tracking_mouse_leave: false,
         });
     }
@@ -676,6 +808,7 @@ fn create_monitor_windows(host: &Rc<RefCell<HostState>>) -> Result<HWND, String>
         let mut h = host.borrow_mut();
         h.primary_hwnd.store(primary.0 as isize, Ordering::SeqCst);
         h.windows = created;
+        h.force_full_render = true;
     }
     // All RefCell borrows are dropped before ShowWindow / SetTimer.
     if !hidden {
@@ -758,6 +891,7 @@ fn show_all_windows(host: &Rc<RefCell<HostState>>) {
             return;
         }
         h.hidden = false;
+        h.force_full_render = true;
         let primary = h.windows.first().map(|w| w.hwnd);
         let hwnds = h.windows.iter().map(|w| w.hwnd).collect();
         (primary, hwnds)
@@ -822,6 +956,19 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_APP_SHOW => {
             show_all_windows(&host);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // Query accessibility & theme outside any HostState borrow, refreshing cache only on OS notification.
+            let new_a11y = read_accessibility();
+            let new_scheme = read_color_scheme();
+            if let Ok(mut h) = host.try_borrow_mut()
+                && (h.cached_a11y != new_a11y || h.cached_scheme != new_scheme)
+            {
+                h.cached_a11y = new_a11y;
+                h.cached_scheme = new_scheme;
+                h.force_full_render = true;
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -942,7 +1089,7 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let now = monotonic_now();
-            let (pt, hit, model, on_stop) = match host.try_borrow() {
+            let (pt, hit, model, on_stop, on_confirm) = match host.try_borrow() {
                 Ok(h) => {
                     let (pt, hit) = match h.find_window(hwnd) {
                         Some(w) => {
@@ -955,20 +1102,27 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                         }
                         None => (Point::ZERO, None),
                     };
-                    (pt, hit, Arc::clone(&h.model), h.on_stop.clone())
+                    (pt, hit, Arc::clone(&h.model), h.on_stop.clone(), h.on_confirm.clone())
                 }
                 Err(_) => return LRESULT(0),
             };
+            let mut confirm_replies = Vec::new();
             match hit {
                 Some(PillHit::ConfirmCancel) => {
                     if let Ok(mut m) = model.lock() {
                         let _ = m.answer_confirm(false, ConfirmSource::Click, now, None, pt);
+                        if on_confirm.is_some() {
+                            confirm_replies = m.drain_confirm_replies();
+                        }
                     }
                 }
                 Some(PillHit::ConfirmNow) => {
                     let reason = live_injected_reason(Some(extra as i64), InjectedInput::shared(), now);
                     if let Ok(mut m) = model.lock() {
                         let _ = m.answer_confirm(true, ConfirmSource::Click, now, reason, pt);
+                        if on_confirm.is_some() {
+                            confirm_replies = m.drain_confirm_replies();
+                        }
                     }
                 }
                 Some(PillHit::LabelStop) => {
@@ -978,16 +1132,30 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 }
                 _ => {}
             }
+            if let Some(cb) = on_confirm {
+                for r in confirm_replies {
+                    cb(r.id, r.approved);
+                }
+            }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             let now = monotonic_now();
-            let (pt, model) = match host.try_borrow() {
-                Ok(h) => (h.cursor_logical(), Arc::clone(&h.model)),
+            let (pt, model, on_confirm) = match host.try_borrow() {
+                Ok(h) => (h.cursor_logical(), Arc::clone(&h.model), h.on_confirm.clone()),
                 Err(_) => return LRESULT(0),
             };
+            let mut confirm_replies = Vec::new();
             if let Ok(mut m) = model.lock() {
                 let _ = m.handle_confirm_key(wparam.0 as u32, extra, now, pt);
+                if on_confirm.is_some() {
+                    confirm_replies = m.drain_confirm_replies();
+                }
+            }
+            if let Some(cb) = on_confirm {
+                for r in confirm_replies {
+                    cb(r.id, r.approved);
+                }
             }
             LRESULT(0)
         }
@@ -1012,6 +1180,8 @@ pub struct WinOverlay {
     pub model: Arc<Mutex<BuddyModel>>,
     config: Arc<Mutex<OverlayConfig>>,
     layout: Arc<Mutex<DisplayLayout>>,
+    on_confirm: Option<OnConfirmCallback>,
+    perf: Arc<Mutex<LatencyTracker>>,
 }
 
 impl WinOverlay {
@@ -1021,13 +1191,32 @@ impl WinOverlay {
         config: OverlayConfig,
         on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
+        Self::start_with_callbacks(model, config, on_stop, None)
+    }
+
+    /// Start the Per-Monitor-V2 60 Hz layered overlay windows with both Stop and
+    /// Confirmation (`(confirm_id, approved)`) callbacks.
+    ///
+    /// `on_confirm` fires immediately when the user clicks `Now` (after `0.5 s`
+    /// settle), clicks `Cancel`, presses `Esc`, or when the confirmation
+    /// countdown expires.
+    pub fn start_with_callbacks(
+        model: Arc<Mutex<BuddyModel>>,
+        config: OverlayConfig,
+        on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_confirm: Option<OnConfirmCallback>,
+    ) -> Result<Self, String> {
         let cfg = Arc::new(Mutex::new(config));
         let layout = Arc::new(Mutex::new(DisplayLayout { monitors: Vec::new() }));
         let primary_hwnd = Arc::new(AtomicIsize::new(0));
+        let perf = Arc::new(Mutex::new(LatencyTracker::new()));
         let model_bg = Arc::clone(&model);
         let cfg_bg = Arc::clone(&cfg);
         let layout_bg = Arc::clone(&layout);
         let primary_bg = Arc::clone(&primary_hwnd);
+        let perf_bg = Arc::clone(&perf);
+        let on_confirm_bg = on_confirm.clone();
+        let on_confirm_hook = on_confirm.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
 
         std::thread::Builder::new()
@@ -1038,6 +1227,7 @@ impl WinOverlay {
                     *cell.borrow_mut() = Some(EscHookContext {
                         model: Arc::clone(&model_bg),
                         layout: Arc::clone(&layout_bg),
+                        on_confirm: on_confirm_hook,
                     });
                 });
 
@@ -1059,6 +1249,9 @@ impl WinOverlay {
                     };
                     let _ = RegisterClassExW(&wc);
 
+                    let cached_a11y = read_accessibility();
+                    let cached_scheme = read_color_scheme();
+
                     let host = Rc::new(RefCell::new(HostState {
                         instance,
                         model: model_bg,
@@ -1066,6 +1259,13 @@ impl WinOverlay {
                         layout: layout_bg,
                         primary_hwnd: primary_bg,
                         on_stop,
+                        on_confirm: on_confirm_bg,
+                        perf: perf_bg,
+                        cached_a11y,
+                        cached_scheme,
+                        last_visual_sig: None,
+                        last_cursor: None,
+                        force_full_render: true,
                         windows: Vec::new(),
                         esc_hook: None,
                         hidden: false,
@@ -1103,7 +1303,14 @@ impl WinOverlay {
             model,
             config: cfg,
             layout,
+            on_confirm,
+            perf,
         })
+    }
+
+    /// Snapshot of rendered/idle-skipped frame counts and frame render latency percentiles.
+    pub fn perf_snapshot(&self) -> OverlayPerfSnapshot {
+        self.perf.lock().map(|p| p.overlay_snapshot()).unwrap_or_default()
     }
 
     pub fn primary_hwnd_raw(&self) -> isize {
@@ -1155,10 +1362,24 @@ impl WinOverlay {
             .lock()
             .map(|l| l.physical_to_logical(pt.x as f64, pt.y as f64))
             .unwrap_or(Point::ZERO);
-        match self.model.lock() {
-            Ok(mut m) => m.handle_confirm_key(vk, extra_info, monotonic_now(), pointer),
-            Err(_) => ConfirmKeyOutcome::Ignored,
+        let (outcome, replies) = match self.model.lock() {
+            Ok(mut m) => {
+                let outcome = m.handle_confirm_key(vk, extra_info, monotonic_now(), pointer);
+                let replies = if self.on_confirm.is_some() {
+                    m.drain_confirm_replies()
+                } else {
+                    Vec::new()
+                };
+                (outcome, replies)
+            }
+            Err(_) => (ConfirmKeyOutcome::Ignored, Vec::new()),
+        };
+        if let Some(cb) = &self.on_confirm {
+            for r in replies {
+                cb(r.id, r.approved);
+            }
         }
+        outcome
     }
 
     /// Hide all overlay windows, pause the 60 Hz timer, and clear `OwnWindows` pill rects.

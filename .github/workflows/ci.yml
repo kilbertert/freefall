@@ -136,6 +136,14 @@ jobs:
             echo "== $t"
             e2e --exact "$t" --test-threads=1 --nocapture
           done
+      - name: Upload live Windows GUI E2E proof
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-live-gui-proof
+          path: .scratch/e2e-live-gui/**
+          retention-days: 7
+          if-no-files-found: error
 
   # The Linux client's real backends against a virtual display, and the
   # AppImage build (never uploaded). Linux only, so no make target.
@@ -312,3 +320,17 @@ jobs:
           python -I scripts/ci/check_msi.py tables $msi[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+          New-Item -ItemType Directory -Force -Path out-msi-proof | Out-Null
+          Copy-Item -LiteralPath $msi[0].FullName -Destination out-msi-proof/
+          $shots = @(Get-ChildItem clients/windows/packaging/out -Filter "msi-live-*.png")
+          if ($shots.Count -lt 1) { throw "expected at least one msi-live-*.png screenshot, found 0" }
+          foreach ($shot in $shots) {
+            Copy-Item -LiteralPath $shot.FullName -Destination out-msi-proof/
+          }
+      - name: Upload built MSI and live HWND proof
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-msi-live-proof
+          path: out-msi-proof/
+          retention-days: 7
+          if-no-files-found: error

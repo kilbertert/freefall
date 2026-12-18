@@ -14,6 +14,7 @@
 //! SDF antialiasing and encodes standard RFC 1950/1951 PNG files.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use freefall_client_core::protocol::Mode;
@@ -860,16 +861,32 @@ pub enum KeyCheckPhase {
 }
 
 /// Unsaved API key draft (never written to disk or logged).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Custom `Debug` redacts `value` so pasted API keys can never leak.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct KeyDraft {
     pub value: String,
     pub replacing: bool,
     pub save_failed: bool,
 }
 
+impl fmt::Debug for KeyDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyDraft")
+            .field("has_value", &self.can_save())
+            .field("masked_len", &self.masked_len())
+            .field("replacing", &self.replacing)
+            .field("save_failed", &self.save_failed)
+            .finish()
+    }
+}
+
 impl KeyDraft {
     pub fn can_save(&self) -> bool {
         !self.value.trim().is_empty()
+    }
+
+    pub fn masked_len(&self) -> usize {
+        self.value.trim().chars().count().min(20)
     }
 
     pub fn begin_replacement(&mut self) {
@@ -1875,6 +1892,41 @@ impl PracticeStage {
             GuidePhase::Done => BuddyVisualState::Done,
         }
     }
+
+    /// Smoothly eases companion Buddy coordinates between two phase targets (`progress` in `0.0..=1.0`).
+    pub fn interpolated_target(from: (f32, f32), to: (f32, f32), progress: f32) -> (f32, f32) {
+        let t = progress.clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        (from.0 + (to.0 - from.0) * eased, from.1 + (to.1 - from.1) * eased)
+    }
+
+    /// Progressive query text during `GuidePhase::Typing` (`""` -> `"J"` -> `"Je"` -> `"Jev"`).
+    pub fn typed_query(phase: GuidePhase, progress: f32) -> &'static str {
+        match phase {
+            GuidePhase::Idle | GuidePhase::Asked | GuidePhase::ClickField => "",
+            GuidePhase::Typing => {
+                let p = progress.clamp(0.0, 1.0);
+                if p < 0.25 {
+                    ""
+                } else if p < 0.55 {
+                    "J"
+                } else if p < 0.80 {
+                    "Je"
+                } else {
+                    "Jev"
+                }
+            }
+            GuidePhase::PressSearch | GuidePhase::Done => "Jev",
+        }
+    }
+}
+
+/// Editable text fields in the Onboarding window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OnboardingTextField {
+    ApiKey,
+    Model,
+    LocalBaseUrl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1986,6 +2038,16 @@ pub struct OnboardingState {
     pub connect_attempts: usize,
     pub last_settings_uri_opened: Option<String>,
     pub test_replies_played: usize,
+
+    // Interactive focus, hover-diff & 60 Hz animation state
+    pub focused_field: Option<OnboardingTextField>,
+    pub field_selected_all: bool,
+    pub hover_id: Option<String>,
+    pub guide_phase_started_ms: Option<u64>,
+    pub guide_phase_progress: f32,
+    pub guide_prev_target: Option<(f32, f32)>,
+    pub first_look_started_ms: Option<u64>,
+    pub first_look_progress: f32,
 }
 
 impl Default for OnboardingState {
@@ -2068,6 +2130,15 @@ impl OnboardingState {
             connect_attempts: 0,
             last_settings_uri_opened: None,
             test_replies_played: 0,
+
+            focused_field: None,
+            field_selected_all: false,
+            hover_id: None,
+            guide_phase_started_ms: None,
+            guide_phase_progress: 1.0,
+            guide_prev_target: None,
+            first_look_started_ms: None,
+            first_look_progress: 0.0,
         }
     }
 
@@ -2092,9 +2163,17 @@ impl OnboardingState {
         self.onboarded = true;
         self.flow = OnboardingFlow::new(OnboardingStep::Agent);
         self.guide_phase = GuidePhase::Idle;
+        self.guide_phase_started_ms = None;
+        self.guide_phase_progress = 1.0;
+        self.guide_prev_target = None;
+        self.first_look_started_ms = None;
+        self.first_look_progress = 0.0;
         self.key_check = KeyCheckPhase::Idle;
         self.key_draft = KeyDraft::default();
         self.manual_open = None;
+        self.focused_field = None;
+        self.field_selected_all = false;
+        self.hover_id = None;
         self.shortcut_recorder.cancel();
         self.ptt_testing = false;
     }
@@ -2452,6 +2531,8 @@ impl OnboardingState {
         }
         self.key_draft = KeyDraft::default();
         self.key_check = KeyCheckPhase::Idle;
+        self.focused_field = None;
+        self.field_selected_all = false;
         self.apply_brain_settings();
     }
 
@@ -2503,6 +2584,8 @@ impl OnboardingState {
         self.first_look_active = true;
         self.first_look_state = DemoRunState::Running;
         self.first_look_ms = None;
+        self.first_look_started_ms = None;
+        self.first_look_progress = 0.0;
         self.forced_mode = Some(Mode::DryRun);
         self.pending_text = vec![INSTANT_DEMO_TEXT.into()];
         self.connect_if_allowed()
@@ -2534,6 +2617,8 @@ impl OnboardingState {
 
     fn end_first_look(&mut self) {
         self.first_look_active = false;
+        self.first_look_started_ms = None;
+        self.first_look_progress = 0.0;
         self.forced_mode = None;
         self.pending_text.clear();
         self.session_open = false;
@@ -2606,14 +2691,336 @@ impl OnboardingState {
     }
 
     pub fn start_guide(&mut self) {
+        self.guide_prev_target = Some(PracticeStage::target(self.guide_phase));
         self.guide_phase = GuidePhase::Asked;
+        self.guide_phase_started_ms = None;
+        self.guide_phase_progress = 0.0;
     }
 
     pub fn advance_guide_phase(&mut self) -> bool {
         let Some(next) = self.guide_phase.next_in_script() else {
             return false;
         };
+        self.guide_prev_target = Some(PracticeStage::target(self.guide_phase));
         self.guide_phase = next;
+        self.guide_phase_started_ms = None;
+        self.guide_phase_progress = if next == GuidePhase::Done { 1.0 } else { 0.0 };
+        true
+    }
+
+    /// Current companion Buddy coordinates on the PracticeStage (smoothly eased during 60 Hz flight).
+    pub fn practice_buddy_pos(&self) -> (f32, f32) {
+        let to = PracticeStage::target(self.guide_phase);
+        if self.reduce_motion || self.guide_phase_progress >= 1.0 {
+            return to;
+        }
+        let from = self.guide_prev_target.unwrap_or(to);
+        PracticeStage::interpolated_target(from, to, self.guide_phase_progress)
+    }
+
+    /// Advances active `"See it work first"` preview and `PracticeStage` 6-phase companion flight
+    /// smoothly at 60 Hz. Returns `true` ONLY while an animation is active and needs a repaint.
+    pub fn tick_animation(&mut self, now_ms: u64) -> bool {
+        let mut active = false;
+
+        if self.first_look_active {
+            let started = *self.first_look_started_ms.get_or_insert(now_ms);
+            let elapsed = now_ms.saturating_sub(started);
+            self.first_look_progress = ((elapsed % 1200) as f32) / 1200.0;
+            active = true;
+        }
+
+        if self.guide_phase.running() {
+            let started = *self.guide_phase_started_ms.get_or_insert(now_ms);
+            let dur = GuidePhase::phase_duration_ms(self.reduce_motion).max(1);
+            let elapsed = now_ms.saturating_sub(started);
+            if elapsed >= dur {
+                self.guide_prev_target = Some(PracticeStage::target(self.guide_phase));
+                if let Some(next) = self.guide_phase.next_in_script() {
+                    self.guide_phase = next;
+                    if next.running() {
+                        self.guide_phase_started_ms = Some(now_ms);
+                        self.guide_phase_progress = 0.0;
+                    } else {
+                        self.guide_phase_started_ms = None;
+                        self.guide_phase_progress = 1.0;
+                    }
+                }
+            } else {
+                self.guide_phase_progress = (elapsed as f32 / dur as f32).clamp(0.0, 1.0);
+            }
+            active = true;
+        }
+
+        active
+    }
+
+    /// Text fields currently rendered and focusable on the active onboarding page.
+    pub fn visible_text_fields(&self) -> Vec<OnboardingTextField> {
+        if self.flow.step() != OnboardingStep::Agent || !self.show_manual() {
+            return Vec::new();
+        }
+        let is_manual_provider = MANUAL_PROVIDERS.iter().any(|(v, _)| *v == self.provider);
+        if !is_manual_provider {
+            return Vec::new();
+        }
+        let mut fields = Vec::new();
+        if self.provider != "Local"
+            && self.chosen_provider().key_account.is_some()
+            && (!self.has_key() || self.key_draft.replacing)
+        {
+            fields.push(OnboardingTextField::ApiKey);
+        }
+        fields.push(OnboardingTextField::Model);
+        if self.provider == "Local" {
+            fields.push(OnboardingTextField::LocalBaseUrl);
+        }
+        fields
+    }
+
+    /// Focuses or blurs an onboarding text field. Returns `true` when focus changes.
+    pub fn focus_field(&mut self, field: Option<OnboardingTextField>) -> bool {
+        let resolved = field.filter(|f| self.visible_text_fields().contains(f));
+        if self.focused_field != resolved || self.field_selected_all {
+            self.focused_field = resolved;
+            self.field_selected_all = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn focused_field_mut(&mut self) -> Option<(OnboardingTextField, &mut String)> {
+        let field = self.focused_field?;
+        if !self.visible_text_fields().contains(&field) {
+            self.focused_field = None;
+            self.field_selected_all = false;
+            return None;
+        }
+        match field {
+            OnboardingTextField::ApiKey => Some((field, &mut self.key_draft.value)),
+            OnboardingTextField::Model => Some((field, &mut self.model)),
+            OnboardingTextField::LocalBaseUrl => {
+                let s = self.local_base_url.get_or_insert_with(String::new);
+                Some((field, s))
+            }
+        }
+    }
+
+    fn normalize_empty_base_url(&mut self) {
+        if self.local_base_url.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.local_base_url = None;
+        }
+    }
+
+    /// Inserts a printable character into the focused text field.
+    pub fn on_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        let selected_all = self.field_selected_all;
+        let Some((field, buf)) = self.focused_field_mut() else {
+            return false;
+        };
+        if selected_all {
+            buf.clear();
+        }
+        buf.push(ch);
+        self.field_selected_all = false;
+        if field == OnboardingTextField::ApiKey {
+            self.key_draft.save_failed = false;
+            self.key_check = KeyCheckPhase::Idle;
+        }
+        true
+    }
+
+    /// Deletes the selected text or last character in the focused text field.
+    pub fn on_backspace(&mut self) -> bool {
+        let selected_all = self.field_selected_all;
+        let Some((field, buf)) = self.focused_field_mut() else {
+            return false;
+        };
+        let changed = if selected_all {
+            let had = !buf.is_empty();
+            buf.clear();
+            had
+        } else {
+            buf.pop().is_some()
+        };
+        self.field_selected_all = false;
+        if changed {
+            if field == OnboardingTextField::ApiKey {
+                self.key_draft.save_failed = false;
+                self.key_check = KeyCheckPhase::Idle;
+            } else if field == OnboardingTextField::LocalBaseUrl {
+                self.normalize_empty_base_url();
+            }
+        }
+        changed
+    }
+
+    /// Clears the selection on Delete when all text is selected in the focused field.
+    pub fn on_delete(&mut self) -> bool {
+        if !self.field_selected_all {
+            return false;
+        }
+        let Some((field, buf)) = self.focused_field_mut() else {
+            return false;
+        };
+        let changed = !buf.is_empty();
+        buf.clear();
+        self.field_selected_all = false;
+        if changed {
+            if field == OnboardingTextField::ApiKey {
+                self.key_draft.save_failed = false;
+                self.key_check = KeyCheckPhase::Idle;
+            } else if field == OnboardingTextField::LocalBaseUrl {
+                self.normalize_empty_base_url();
+            }
+        }
+        changed
+    }
+
+    /// Pastes clipboard text (`Ctrl+V`) into the focused text field (stripping control/newline chars).
+    pub fn on_paste(&mut self, text: &str) -> bool {
+        let sanitized: String = text.chars().filter(|c| !c.is_control()).collect();
+        if sanitized.is_empty() {
+            return false;
+        }
+        let selected_all = self.field_selected_all;
+        let Some((field, buf)) = self.focused_field_mut() else {
+            return false;
+        };
+        if selected_all {
+            buf.clear();
+        }
+        if field == OnboardingTextField::ApiKey {
+            buf.push_str(sanitized.trim());
+        } else {
+            buf.push_str(&sanitized);
+        }
+        self.field_selected_all = false;
+        if field == OnboardingTextField::ApiKey {
+            self.key_draft.save_failed = false;
+            self.key_check = KeyCheckPhase::Idle;
+        }
+        true
+    }
+
+    /// Selects all text in the focused text field (`Ctrl+A`).
+    pub fn on_select_all(&mut self) -> bool {
+        let Some((_, buf)) = self.focused_field_mut() else {
+            return false;
+        };
+        if buf.is_empty() {
+            return false;
+        }
+        self.field_selected_all = true;
+        true
+    }
+
+    /// Handles `Return`: submits API key check when ApiKey is focused, commits custom
+    /// Model/Base URL, or invokes the page's primary button when no text field is focused.
+    pub fn on_return(&mut self) -> bool {
+        match self.focused_field {
+            Some(OnboardingTextField::ApiKey) => {
+                self.field_selected_all = false;
+                self.dispatch(OnboardingAction::CheckAndSaveKey)
+            }
+            Some(OnboardingTextField::Model) => {
+                self.model = self.model.trim().to_string();
+                self.focused_field = None;
+                self.field_selected_all = false;
+                self.apply_brain_settings();
+                true
+            }
+            Some(OnboardingTextField::LocalBaseUrl) => {
+                if let Some(u) = self.local_base_url.as_mut() {
+                    *u = u.trim().to_string();
+                }
+                self.normalize_empty_base_url();
+                self.focused_field = None;
+                self.field_selected_all = false;
+                self.apply_brain_settings();
+                true
+            }
+            None => self.dispatch(OnboardingAction::Primary),
+        }
+    }
+
+    /// Moves keyboard focus forward (`reverse = false`) or backward (`reverse = true`) across visible fields.
+    pub fn on_tab(&mut self, reverse: bool) -> bool {
+        let fields = self.visible_text_fields();
+        if fields.is_empty() {
+            return self.focus_field(None);
+        }
+        let next = match self.focused_field.and_then(|f| fields.iter().position(|c| *c == f)) {
+            None => {
+                if reverse {
+                    fields.last().copied()
+                } else {
+                    fields.first().copied()
+                }
+            }
+            Some(idx) => {
+                if reverse {
+                    if idx == 0 { None } else { Some(fields[idx - 1]) }
+                } else if idx + 1 >= fields.len() {
+                    None
+                } else {
+                    Some(fields[idx + 1])
+                }
+            }
+        };
+        self.focus_field(next)
+    }
+
+    /// Updates hovered control ID against `scene`. Returns `true` ONLY when hovered control ID changes
+    /// (suppressing redundant mouse-move repaints).
+    pub fn on_mouse_move(&mut self, x: f32, y: f32, scene: &OnboardingScene) -> bool {
+        let next = scene.hit_id(x, y).map(str::to_string);
+        if next != self.hover_id {
+            self.hover_id = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a Win32 key press while the Voice-step shortcut recorder is active.
+    pub fn on_record_key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, win: bool) -> bool {
+        if !self.shortcut_recorder.recording {
+            return false;
+        }
+        // Ignore bare modifier keys while user is holding them to build a chord.
+        if matches!(vk, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5) {
+            return false;
+        }
+        if vk == 0x1B && !ctrl && !shift && !alt && !win {
+            self.shortcut_recorder.cancel();
+            return true;
+        }
+        let key = match vk {
+            0x20 => "Space".to_string(),
+            0x09 => "Tab".to_string(),
+            0x0D => "Return".to_string(),
+            0x1B => "Esc".to_string(),
+            0x2E => "Delete".to_string(),
+            0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
+            0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+            other => format!("Key{other}"),
+        };
+        let candidate = ShortcutBinding {
+            ctrl,
+            shift,
+            alt,
+            win,
+            key,
+        };
+        let others: Vec<&ShortcutBinding> = self.open_shortcut.iter().collect();
+        if let Some(accepted) = self.shortcut_recorder.record(candidate, &others) {
+            self.talk_shortcut = accepted;
+        }
         true
     }
 
@@ -2635,6 +3042,9 @@ impl OnboardingState {
         let facts = self.facts();
         let moved = self.flow.next(facts);
         if moved {
+            self.focused_field = None;
+            self.field_selected_all = false;
+            self.hover_id = None;
             if self.flow.finished() {
                 self.complete();
             } else {
@@ -2651,6 +3061,9 @@ impl OnboardingState {
         }
         let moved = self.flow.back();
         if moved {
+            self.focused_field = None;
+            self.field_selected_all = false;
+            self.hover_id = None;
             self.remember_step();
         }
         moved
@@ -2660,6 +3073,9 @@ impl OnboardingState {
         let facts = self.facts();
         let moved = self.flow.skip(facts);
         if moved {
+            self.focused_field = None;
+            self.field_selected_all = false;
+            self.hover_id = None;
             self.remember_step();
         }
         moved
@@ -2669,6 +3085,9 @@ impl OnboardingState {
         self.onboarded = true;
         self.onboarding_resume_step = None;
         self.ptt_testing = false;
+        self.focused_field = None;
+        self.field_selected_all = false;
+        self.hover_id = None;
         self.shortcut_recorder.cancel();
     }
 }
@@ -2687,6 +3106,7 @@ pub enum OnboardingAction {
     CancelChatGptSignIn,
     ToggleManualSection,
     SelectProvider(String),
+    FocusField(OnboardingTextField),
     BeginReplaceKey,
     CheckAndSaveKey,
     SaveKeyWithoutChecking,
@@ -2714,6 +3134,47 @@ pub enum OnboardingAction {
     Primary,
 }
 
+impl OnboardingAction {
+    /// Stable control identifier used for hover-diff tracking and accessibility diagnostics.
+    pub fn control_id(&self) -> String {
+        match self {
+            Self::RunFirstLook => "onboarding:first_look".into(),
+            Self::CheckAccountsAgain => "onboarding:check_accounts".into(),
+            Self::UseAgentCli(cli) => format!("onboarding:cli:{cli:?}"),
+            Self::StartChatGptSignIn => "onboarding:chatgpt_sign_in".into(),
+            Self::CancelChatGptSignIn => "onboarding:chatgpt_cancel".into(),
+            Self::ToggleManualSection => "onboarding:toggle_manual".into(),
+            Self::SelectProvider(p) => format!("onboarding:provider:{p}"),
+            Self::FocusField(f) => format!("onboarding:field:{f:?}"),
+            Self::BeginReplaceKey => "onboarding:replace_key".into(),
+            Self::CheckAndSaveKey => "onboarding:check_save_key".into(),
+            Self::SaveKeyWithoutChecking => "onboarding:save_key_unchecked".into(),
+            Self::UseDemoModel => "onboarding:use_demo".into(),
+            Self::SelectCaptureScope(s) => format!("onboarding:scope:{s:?}"),
+            Self::SelectPrivateApp(a) => format!("onboarding:private_app:{a}"),
+            Self::OpenPermissionSettings(i) => format!("onboarding:perm:{i}"),
+            Self::ToggleShortcutRecorder => "onboarding:shortcut_recorder".into(),
+            Self::RestoreDefaultShortcut => "onboarding:shortcut_restore".into(),
+            Self::ToggleHoldToTalkTest => "onboarding:ptt_test".into(),
+            Self::DownloadSpeechModel(id) => format!("onboarding:speech_dl:{id}"),
+            Self::CancelSpeechDownload => "onboarding:speech_cancel".into(),
+            Self::UseSpeechModel(id) => format!("onboarding:speech_use:{id}"),
+            Self::UseCloudSpeech => "onboarding:speech_cloud".into(),
+            Self::ToggleVoiceOn => "onboarding:voice_on".into(),
+            Self::SelectReplyVoiceEngine(e) => format!("onboarding:voice_engine:{e:?}"),
+            Self::PlayTestReply => "onboarding:play_test".into(),
+            Self::RunPracticeGuide => "onboarding:practice_guide".into(),
+            Self::RunScreenDryRun => "onboarding:screen_dry_run".into(),
+            Self::SelectMode(m) => format!("onboarding:mode:{m:?}"),
+            Self::ToggleLaunchAtSignIn => "onboarding:launch_at_sign_in".into(),
+            Self::ToggleMemoryEnabled => "onboarding:memory_enabled".into(),
+            Self::Back => "onboarding:back".into(),
+            Self::Skip => "onboarding:skip".into(),
+            Self::Primary => "onboarding:primary".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessibilityEntry {
     pub label: String,
@@ -2724,6 +3185,7 @@ pub struct AccessibilityEntry {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HitTarget {
+    pub id: String,
     pub rect: Rect,
     pub action: OnboardingAction,
     pub label: String,
@@ -2747,6 +3209,14 @@ impl OnboardingScene {
             .rev()
             .find(|t| t.enabled && t.rect.contains(x, y))
             .map(|t| t.action.clone())
+    }
+
+    pub fn hit_id(&self, x: f32, y: f32) -> Option<&str> {
+        self.targets
+            .iter()
+            .rev()
+            .find(|t| t.enabled && t.rect.contains(x, y))
+            .map(|t| t.id.as_str())
     }
 }
 
@@ -2791,9 +3261,12 @@ impl OnboardingState {
                 self.choose_model(&p);
                 true
             }
+            OnboardingAction::FocusField(field) => self.focus_field(Some(field)),
             OnboardingAction::BeginReplaceKey => {
                 self.key_draft.begin_replacement();
                 self.key_check = KeyCheckPhase::Idle;
+                self.focused_field = Some(OnboardingTextField::ApiKey);
+                self.field_selected_all = false;
                 true
             }
             OnboardingAction::CheckAndSaveKey => {
@@ -3534,6 +4007,7 @@ impl SceneCollector {
             is_control: true,
         });
         self.targets.push(HitTarget {
+            id: action.control_id(),
             rect,
             action,
             label,
@@ -3625,7 +4099,7 @@ fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (
                         .then(|| state.shared_app().unwrap_or("One app")),
                 ),
                 OnboardingStep::Permissions => draw_permissions_art(c, hero_rect, state.grants()),
-                OnboardingStep::Practice => draw_practice_stage(c, hero_rect, state.guide_phase),
+                OnboardingStep::Practice => draw_practice_stage(c, hero_rect, state),
                 OnboardingStep::Agent | OnboardingStep::Voice => {}
             }
         }
@@ -3679,11 +4153,19 @@ fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (
                 if let Some(line) = state.first_look_line() {
                     collector.push_label(line.clone());
                     if let Some(c) = &mut canvas {
+                        let mut tx = br.x + bw + 10.0;
+                        if state.first_look_active {
+                            let pulse = 0.5 + 0.5 * (state.first_look_progress * std::f32::consts::TAU).sin();
+                            let mut dot = action_col;
+                            dot[3] = (120.0 + 135.0 * pulse).round() as u8;
+                            c.fill_circle(tx + 4.0, y + 11.0, 3.5 + 1.0 * pulse, dot);
+                            tx += 14.0;
+                        }
                         c.draw_text_wrapped(
                             &line,
-                            br.x + bw + 10.0,
+                            tx,
                             y + 6.0,
-                            (content_w - bw - 10.0).max(160.0),
+                            (content_w - (tx - left)).max(150.0),
                             TextStyle::new(1, false, 14.0, ink2),
                         );
                     }
@@ -3931,7 +4413,7 @@ fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (
                 let card_h = if !is_manual_provider {
                     54.0
                 } else if state.provider == "Local" {
-                    142.0
+                    170.0
                 } else if has_verdict {
                     194.0 + extra_hint_h
                 } else {
@@ -4020,12 +4502,22 @@ fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (
                             } else {
                                 "*".repeat(state.key_draft.value.chars().count().min(28))
                             };
+                            let api_focused = state.focused_field == Some(OnboardingTextField::ApiKey);
                             if let Some(c) = &mut canvas {
-                                draw_field_look(c, field_r, &field_txt, placeholder, false, theme);
+                                draw_field_look_interactive(
+                                    c,
+                                    field_r,
+                                    &field_txt,
+                                    placeholder,
+                                    false,
+                                    api_focused,
+                                    api_focused && state.field_selected_all,
+                                    theme,
+                                );
                             }
                             collector.push_control(
                                 field_r,
-                                OnboardingAction::CheckAndSaveKey,
+                                OnboardingAction::FocusField(OnboardingTextField::ApiKey),
                                 format!("{} API key", chosen.name),
                                 format!(
                                     "Checked with {}, then saved to Windows Credential Manager, never to a file.",
@@ -4114,13 +4606,23 @@ fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (
                     if let Some(c) = &mut canvas {
                         c.draw_text("Model", left + 14.0, my + 7.0, 1, true, ink2);
                     }
-                    let model_r = Rect::new(left + 64.0, my, 240.0, 26.0);
+                    let model_r = Rect::new(left + 72.0, my, 240.0, 26.0);
+                    let model_focused = state.focused_field == Some(OnboardingTextField::Model);
                     if let Some(c) = &mut canvas {
-                        draw_field_look(c, model_r, &state.model, false, false, theme);
+                        draw_field_look_interactive(
+                            c,
+                            model_r,
+                            &state.model,
+                            state.model.is_empty(),
+                            false,
+                            model_focused,
+                            model_focused && state.field_selected_all,
+                            theme,
+                        );
                     }
                     collector.push_control(
                         model_r,
-                        OnboardingAction::SelectProvider(state.provider.clone()),
+                        OnboardingAction::FocusField(OnboardingTextField::Model),
                         "Model name".into(),
                         format!(
                             "The model id for {}. The default is fine.",
@@ -4130,6 +4632,42 @@ fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (
                         true,
                     );
                     my += 32.0;
+
+                    if state.provider == "Local" {
+                        if let Some(c) = &mut canvas {
+                            c.draw_text("Base URL", left + 14.0, my + 7.0, 1, true, ink2);
+                        }
+                        let url_r = Rect::new(left + 86.0, my, content_w - 100.0, 26.0);
+                        let url_val = state.local_base_url.as_deref().unwrap_or("");
+                        let url_placeholder = url_val.is_empty();
+                        let url_display = if url_placeholder {
+                            "http://127.0.0.1:11434"
+                        } else {
+                            url_val
+                        };
+                        let url_focused = state.focused_field == Some(OnboardingTextField::LocalBaseUrl);
+                        if let Some(c) = &mut canvas {
+                            draw_field_look_interactive(
+                                c,
+                                url_r,
+                                url_display,
+                                url_placeholder,
+                                false,
+                                url_focused,
+                                url_focused && state.field_selected_all,
+                                theme,
+                            );
+                        }
+                        collector.push_control(
+                            url_r,
+                            OnboardingAction::FocusField(OnboardingTextField::LocalBaseUrl),
+                            "Ollama base URL".into(),
+                            "Optional custom Ollama endpoint URL (default http://127.0.0.1:11434).".into(),
+                            Some(url_display.into()),
+                            true,
+                        );
+                        my += 30.0;
+                    }
 
                     if let Some(c) = &mut canvas {
                         c.draw_text(&state.data_line(&state.provider), left + 14.0, my, 1, true, ink);
@@ -5061,6 +5599,24 @@ fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (
         c.draw_text(&note, right_edge - nw, btn_y + 14.0, 1, true, ink2);
     }
 
+    // Subtle hover highlight for the hovered interactive control (zero pixel diff when hover_id is None).
+    if let Some(hover_id) = state.hover_id.as_deref()
+        && let Some(c) = &mut canvas
+        && let Some(target) = collector.targets.iter().rev().find(|t| t.enabled && t.id == hover_id)
+    {
+        let tint = match theme {
+            ThemeMode::Light => [201, 60, 18, 22],
+            ThemeMode::Dark => [255, 154, 120, 32],
+        };
+        let border = match theme {
+            ThemeMode::Light => [201, 60, 18, 120],
+            ThemeMode::Dark => [255, 154, 120, 140],
+        };
+        let radius = (target.rect.h * 0.35).min(12.0);
+        c.fill_rounded_rect(target.rect, radius, tint);
+        c.stroke_rounded_rect(target.rect, radius, 1.0, border);
+    }
+
     (
         OnboardingScene {
             width: WINDOW_WIDTH,
@@ -5143,14 +5699,49 @@ fn draw_keycap(c: &mut Canvas, r: Rect, label: &str, theme: ThemeMode) {
 }
 
 fn draw_field_look(c: &mut Canvas, r: Rect, text: &str, placeholder: bool, menu: bool, theme: ThemeMode) {
+    draw_field_look_interactive(c, r, text, placeholder, menu, false, false, theme);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_field_look_interactive(
+    c: &mut Canvas,
+    r: Rect,
+    text: &str,
+    placeholder: bool,
+    menu: bool,
+    focused: bool,
+    selected_all: bool,
+    theme: ThemeMode,
+) {
     c.fill_rounded_rect(r, 6.0, ObPalette::SURFACE.rgba(theme));
-    c.stroke_rounded_rect(r, 6.0, 1.0, ObPalette::LINE.rgba(theme));
+    let border_col = if focused {
+        ObPalette::ACTION.rgba(theme)
+    } else {
+        ObPalette::LINE.rgba(theme)
+    };
+    c.stroke_rounded_rect(r, 6.0, if focused { 2.0 } else { 1.0 }, border_col);
+    if selected_all && !placeholder && !text.is_empty() {
+        let sel_w = measure_text(text, 1, false).min(r.w - 16.0).max(4.0);
+        let sel_col = match theme {
+            ThemeMode::Light => [201, 60, 18, 42],
+            ThemeMode::Dark => [255, 154, 120, 56],
+        };
+        c.fill_rounded_rect(Rect::new(r.x + 6.0, r.y + 4.0, sel_w + 4.0, r.h - 8.0), 3.0, sel_col);
+    }
     let col = if placeholder {
         ObPalette::INK2.rgba(theme)
     } else {
         ObPalette::INK.rgba(theme)
     };
     c.draw_text(text, r.x + 8.0, r.y + (r.h - 10.0) * 0.5, 1, false, col);
+    if focused && !selected_all {
+        let text_w = if placeholder { 0.0 } else { measure_text(text, 1, false) };
+        let caret_x = (r.x + 9.0 + text_w).min(r.x + r.w - 6.0);
+        c.fill_rect(
+            Rect::new(caret_x, r.y + 5.0, 1.5, r.h - 10.0),
+            ObPalette::ACTION.rgba(theme),
+        );
+    }
     if menu {
         c.draw_text(
             "v",
@@ -5337,7 +5928,8 @@ fn draw_permissions_art(c: &mut Canvas, hero: Rect, granted: [bool; 3]) {
     }
 }
 
-fn draw_practice_stage(c: &mut Canvas, hero: Rect, phase: GuidePhase) {
+fn draw_practice_stage(c: &mut Canvas, hero: Rect, state: &OnboardingState) {
+    let phase = state.guide_phase;
     let paper = hex_rgba(0xFFFFFF, 255);
     let paper_ink = hex_rgba(0x15171C, 255);
     let paper_ink2 = hex_rgba(0x50555F, 255);
@@ -5370,7 +5962,7 @@ fn draw_practice_stage(c: &mut Canvas, hero: Rect, phase: GuidePhase) {
         if field_active { 2.0 } else { 1.0 },
         if field_active { orange } else { paper_line },
     );
-    let query = PracticeStage::query(phase);
+    let query = PracticeStage::typed_query(phase, state.guide_phase_progress);
     let qtext = if query.is_empty() { "Search people" } else { query };
     c.draw_text(
         qtext,
@@ -5420,8 +6012,8 @@ fn draw_practice_stage(c: &mut Canvas, hero: Rect, phase: GuidePhase) {
         c.draw_text(btxt, br.x + 12.0, br.y + 11.0, 1, true, paper_ink);
     }
 
-    // Companion Buddy Drop with tip at target
-    let (tx, ty) = PracticeStage::target(phase);
+    // Companion Buddy Drop with smooth eased flight tip at current animated position
+    let (tx, ty) = state.practice_buddy_pos();
     c.draw_buddy_drop(tx - 4.0, hero.y + ty - 4.0, 1.4, PracticeStage::buddy_state(phase));
 
     // Active orange caption pill

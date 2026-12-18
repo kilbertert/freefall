@@ -27,8 +27,10 @@ blocked case is reported as such with its reason, never as passed.
 | QA-05 | Open, copy, select-all | `exec_parity`, `e2e_windows::open_target_and_clipboard_round_trip` (E1) | CI log |
 | QA-06 | UI shots Light and Dark | `e2e_windows::freefall_app_cli_renders_and_self_tests` (E1), visual review (E3) | PNG set, review notes |
 | QA-07 | Drawing shots | `subcommands` unit tests (E3), `freefall-windows draw-shots` (E1) | PNG set |
-| QA-08 | Installer | `msi` job: `check_msi.py tables`, `check-msi.ps1` (E2) | CI log |
+| QA-08 | Installer & installed live `.exe` GUI | `msi` job: `check_msi.py tables`, `check-msi.ps1` (E2) | CI log, `windows-msi-live-proof` artifact (`Freefall-*-x64.msi`, `msi-live-popover-hwnd.png`) |
 | QA-09 | Desktop launch, tray, voice | Manual (E4) | Recorded checklist |
+| QA-10 | Zero-arg live `Freefall.exe` GUI workflow | `e2e_windows::live_freefall_exe_gui_workflow_and_60fps_smoothness` (E1) | CI log, `windows-live-gui-proof` artifact (`01..07-*-live.png`) |
+| QA-11 | 60 FPS overlay & HiDPI WindowHost smoothness SLA | `smoothness_hidpi_parity` (E1, E3); `e2e_windows::live_freefall_exe_gui_workflow_and_60fps_smoothness` (E1) | CI log, `smoothness-report.json` in `windows-live-gui-proof` |
 
 ## Cases
 
@@ -97,11 +99,17 @@ blocked case is reported as such with its reason, never as passed.
 - Expected: 30 PNGs (15 scenes, Light and Dark), each 1920x1200.
 - Cleanup: delete `<tmp>`.
 
-### QA-08 Installer round trip (automated)
+### QA-08 Installer round trip and installed zero-arg GUI acceptance (automated)
 
 - Environment: E2.
-- Actions: `build-msi.ps1 -HostPython python`; `check_msi.py tables <msi>`; `check-msi.ps1 -Msi <msi>` (install, check, uninstall).
-- Expected: the MSI tables list the launchers, `bin\Freefall.exe`, the Start menu entry and PATH; after install Apps and features lists Freefall, the brain answers, `freefall doctor` runs; after uninstall the program folder and shortcuts are gone.
+- Actions:
+  1. Run `build-msi.ps1 -HostPython python` and `check_msi.py tables <msi>`.
+  2. Run `check-msi.ps1 -Msi <msi>`: silent `msiexec /i` install, Apps & Features / PATH / Start Menu / bundled Python import checks.
+  3. Launch installed `bin\Freefall.exe` with zero arguments in an isolated first-run `FREEFALL_STATE_DIR`: verify `FreefallTrayHostWindow`, visible `FreefallUiHostWindow` (`"Freefall"`, `>= 700x680`) in `< 8 s`, zero `ConsoleWindowClass` windows, second-instance zero-arg launch exiting `0` in `< 5 s` while primary stays alive, and clean quit in `< 5 s`.
+  4. Launch installed `bin\Freefall.exe` with zero arguments in an isolated onboarded `FREEFALL_STATE_DIR` (`provider: "Demo"`, `model: "demo"`, `autoStartBrain: true`, `seeFreefall: true`): verify visible `360px` Command Box Popover and bundled `brain\python\python.exe` child process with zero `ConsoleWindowClass` windows in `< 15 s`, capture live HWND via `PrintWindow` (`PW_RENDERFULLCONTENT = 2`) into `msi-live-popover-hwnd.png`, verify PNG size `> 3 KB` and non-uniform pixels, then cleanly quit and verify zero orphan `Freefall.exe` or bundled `python.exe` processes within `< 8 s`.
+  5. Run `msiexec /x` uninstall and verify Apps & Features entry, Start Menu shortcuts, install folder, and machine PATH entry are all removed.
+  6. Upload the built MSI and `msi-live-*.png` as artifact `windows-msi-live-proof`.
+- Expected: every install, live GUI, bundled brain, `PrintWindow` PNG, teardown, and uninstall check passes; `windows-msi-live-proof` artifact is non-empty and visually verified.
 - Cleanup: performed by `check-msi.ps1`.
 
 ### QA-09 Desktop launch, tray and voice (manual)
@@ -117,3 +125,28 @@ blocked case is reported as such with its reason, never as passed.
   6. Quit from the tray menu.
 - Expected: no console window flashes; the tray shows the Drop icon with an orange dot while active; the dry run appears in the popover and in History with the six-clock bars; the microphone opens only while the shortcut is held; the second launch reopens the existing popover instead of starting another instance; quitting stops the brain the app started.
 - Cleanup: uninstall the MSI.
+
+### QA-10 Zero-arg live `Freefall.exe` interactive GUI workflow (automated)
+
+- Environment: E1.
+- Preconditions: `FREEFALL_WINDOWS_E2E=1`, scripted `fake_brain.py`, `freefall-fixture.exe`, and isolated `FREEFALL_STATE_DIR`.
+- Actions:
+  1. Launch compiled `Freefall.exe` with zero CLI arguments and measure cold-start to visible `720x700` Onboarding `FreefallUiHostWindow`.
+  2. Assert zero `ConsoleWindowClass` windows belong to `Freefall.exe` or child `python.exe`, and capture live HWND PNG `01-onboarding-first-run-live.png`.
+  3. Drive real Win32 mouse, keyboard, and `Ctrl+V` input through Onboarding (including Practice animation -> `02-onboarding-practice-live.png`) until Done.
+  4. Verify `settings.json` persists `"onboarded": true`, `FreefallTrayHostWindow` exists, and `360px` Command Box Popover opens and connects (`03-popover-connected-live.png`).
+  5. Launch a second zero-argument `Freefall.exe` and verify reopen exit code `0` in `< 3 s`.
+  6. Submit a real typed task (`WM_CHAR` + `VK_RETURN`) exercising `confirm.request`, `say`, and `clock.report`; capture `04-overlay-confirm-pill-live.png` and `05-popover-task-done-live.png`.
+  7. Open live Settings (switch panes, exercise `WM_DPICHANGED` `144 DPI` / `1.5x` scaling -> `06-settings-models-live.png`) and live History showing six-clock bars (`07-history-6clocks-live.png`).
+  8. Trigger clean quit and confirm `Freefall.exe` and its managed brain exit `0` within `< 5 s` with zero orphans.
+- Expected: cold-start `< 2000 ms`; all 7 live HWND PNGs are non-blank crisp UI renders uploaded in `windows-live-gui-proof`; zero console windows and zero orphan processes.
+- Cleanup: isolated temp dir and child processes cleaned up by the test drop guard.
+
+### QA-11 60 FPS overlay and HiDPI `WindowHost` smoothness SLAs (automated)
+
+- Environment: E1 (real Win32 desktop benchmark in `rust-windows`), E3 (OS-neutral dirty-rect & HiDPI unit benchmark in `smoothness_hidpi_parity`).
+- Actions:
+  1. Run `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test smoothness_hidpi_parity` to verify zero ghost pixels across a 120-frame Buddy flight + ripple + pill animation, idle frame skip, 1920x1080 dirty-rect render `p95 < 4 ms`, and exact HiDPI destination rect alignment at 100%/125%/150%/200%.
+  2. Run `e2e_windows::live_freefall_exe_gui_workflow_and_60fps_smoothness` on `windows-latest` to measure real 60 Hz overlay (120 frames + idle skip) and `WindowHost` (30 repaints) telemetry into `.scratch/e2e-live-gui/smoothness-report.json`.
+- Expected: hard SLAs pass on real Windows (`overlay p95 < 8 ms`, `frames_skipped_idle > 0`, `window paint p95 < 16 ms`) and `smoothness-report.json` is uploaded in `windows-live-gui-proof`.
+- Cleanup: temporary `.scratch/e2e-live-gui/` artifacts are scoped to the CI job workspace.

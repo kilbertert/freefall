@@ -527,11 +527,193 @@ impl HistoryState {
         }
         effects
     }
+
+    /// Appends a printable character to the sidebar `"Search tasks"` query.
+    pub fn on_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        self.query.push(ch);
+        self.copied_feedback = false;
+        true
+    }
+
+    /// Removes the last character from the sidebar `"Search tasks"` query.
+    pub fn on_backspace(&mut self) -> bool {
+        let removed = self.query.pop().is_some();
+        if removed {
+            self.copied_feedback = false;
+        }
+        removed
+    }
+
+    /// Pastes clipboard text (`Ctrl+V`) into the sidebar `"Search tasks"` query (stripping control chars).
+    pub fn on_paste(&mut self, text: &str) -> bool {
+        let sanitized: String = text.chars().filter(|c| !c.is_control()).collect();
+        if sanitized.is_empty() {
+            return false;
+        }
+        self.query.push_str(&sanitized);
+        self.copied_feedback = false;
+        true
+    }
+
+    /// Clears the sidebar `"Search tasks"` query.
+    pub fn clear_query(&mut self) -> bool {
+        if self.query.is_empty() {
+            return false;
+        }
+        self.query.clear();
+        self.copied_feedback = false;
+        true
+    }
+}
+
+/// View-local interactive state for the History window (scroll offsets, hover-diff,
+/// and search field focus/select-all) kept separate from projected [`HistoryState`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HistoryViewInteraction {
+    pub sidebar_scroll: f32,
+    pub detail_scroll: f32,
+    pub hover_id: Option<String>,
+    pub search_focused: bool,
+    pub search_selected_all: bool,
+}
+
+impl HistoryViewInteraction {
+    /// Focuses or blurs the `"Search tasks"` input.
+    pub fn focus_search(&mut self, focused: bool) -> bool {
+        if self.search_focused != focused || self.search_selected_all {
+            self.search_focused = focused;
+            self.search_selected_all = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets detail pane scroll (e.g. when selecting a different task).
+    pub fn reset_detail_scroll(&mut self) {
+        self.detail_scroll = 0.0;
+    }
+
+    /// Scrolls either the sidebar (`x < HISTORY_SIDEBAR_WIDTH`) or detail pane (`x >= HISTORY_SIDEBAR_WIDTH`),
+    /// clamped to exact content bounds. Returns `true` ONLY when the scroll offset actually changed.
+    pub fn on_mouse_wheel(&mut self, x: f32, _y: f32, delta_y: f32, layout: &HistoryLayout) -> bool {
+        let sb = HISTORY_SIDEBAR_WIDTH as f32;
+        if x < sb {
+            let max_scroll = (layout.sidebar_content_height - layout.sidebar_viewport.h).max(0.0);
+            let next = (self.sidebar_scroll + delta_y).clamp(0.0, max_scroll);
+            if (next - self.sidebar_scroll).abs() > f32::EPSILON {
+                self.sidebar_scroll = next;
+                true
+            } else {
+                false
+            }
+        } else {
+            let max_scroll = (layout.detail_content_height - layout.detail_viewport.h).max(0.0);
+            let next = (self.detail_scroll + delta_y).clamp(0.0, max_scroll);
+            if (next - self.detail_scroll).abs() > f32::EPSILON {
+                self.detail_scroll = next;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Updates hovered hit region against `layout`. Returns `true` ONLY when the hovered control ID changes
+    /// (suppressing redundant mouse-move repaints).
+    pub fn on_mouse_move(&mut self, x: f32, y: f32, layout: &HistoryLayout) -> bool {
+        let next = layout.hit_test(x, y).map(str::to_string);
+        if next != self.hover_id {
+            self.hover_id = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Selects all text in `"Search tasks"` (`Ctrl+A`).
+    pub fn on_select_all(&mut self, state: &HistoryState) -> bool {
+        if state.query.is_empty() {
+            return false;
+        }
+        self.search_focused = true;
+        self.search_selected_all = true;
+        true
+    }
+
+    /// Inserts a character into `"Search tasks"` (replacing selection when `search_selected_all` is set).
+    pub fn on_char(&mut self, state: &mut HistoryState, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        self.search_focused = true;
+        if self.search_selected_all {
+            state.query.clear();
+            self.search_selected_all = false;
+        }
+        let changed = state.on_char(ch);
+        if changed {
+            self.sidebar_scroll = 0.0;
+        }
+        changed
+    }
+
+    /// Pastes clipboard text (`Ctrl+V`) into `"Search tasks"` (replacing selection when `search_selected_all` is set).
+    pub fn on_paste(&mut self, state: &mut HistoryState, text: &str) -> bool {
+        let sanitized: String = text.chars().filter(|c| !c.is_control()).collect();
+        if sanitized.is_empty() {
+            return false;
+        }
+        self.search_focused = true;
+        if self.search_selected_all {
+            state.query.clear();
+            self.search_selected_all = false;
+        }
+        let changed = state.on_paste(&sanitized);
+        if changed {
+            self.sidebar_scroll = 0.0;
+        }
+        changed
+    }
+
+    /// Handles Backspace in `"Search tasks"` (clears entire query when `search_selected_all` is set).
+    pub fn on_backspace(&mut self, state: &mut HistoryState) -> bool {
+        let changed = if self.search_selected_all {
+            self.search_selected_all = false;
+            state.clear_query()
+        } else {
+            state.on_backspace()
+        };
+        if changed {
+            self.sidebar_scroll = 0.0;
+        }
+        changed
+    }
+
+    /// Handles Delete in `"Search tasks"` when all text is selected.
+    pub fn on_delete(&mut self, state: &mut HistoryState) -> bool {
+        if !self.search_selected_all {
+            return false;
+        }
+        self.search_selected_all = false;
+        let changed = state.clear_query();
+        if changed {
+            self.sidebar_scroll = 0.0;
+        }
+        changed
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct HistoryLayout {
     pub hit_regions: Vec<HitRegion>,
+    pub sidebar_viewport: Rect,
+    pub sidebar_content_height: f32,
+    pub detail_viewport: Rect,
+    pub detail_content_height: f32,
 }
 
 impl HistoryLayout {
@@ -541,6 +723,10 @@ impl HistoryLayout {
             .rev()
             .find(|r| r.rect.contains(x, y))
             .map(|r| r.id.as_str())
+    }
+
+    pub fn rect_of(&self, id: &str) -> Option<Rect> {
+        self.hit_regions.iter().rev().find(|r| r.id == id).map(|r| r.rect)
     }
 }
 
@@ -726,6 +912,16 @@ pub fn sample_history_state() -> HistoryState {
 
 /// Renders a crisp `780x520` History RGBA image and returns its layout hit-regions.
 pub fn render_history_rgba(state: &HistoryState, theme: ThemeMode) -> (RgbaImage, HistoryLayout) {
+    render_history_rgba_interactive(state, &HistoryViewInteraction::default(), theme)
+}
+
+/// Renders a crisp `780x520` History RGBA image with scroll offsets, search focus/selection,
+/// and subtle hover highlights.
+pub fn render_history_rgba_interactive(
+    state: &HistoryState,
+    interaction: &HistoryViewInteraction,
+    theme: ThemeMode,
+) -> (RgbaImage, HistoryLayout) {
     let p = Palette::for_theme(theme);
     let mut c = Canvas::new(HISTORY_WINDOW_WIDTH, HISTORY_WINDOW_HEIGHT, p.surface);
     let mut layout = HistoryLayout::default();
@@ -752,7 +948,16 @@ pub fn render_history_rgba(state: &HistoryState, theme: ThemeMode) -> (RgbaImage
     // Search input ("Search tasks")
     let search_rect = Rect::new(12.0, 42.0, sb - 24.0, 26.0);
     c.fill_rounded_rect(search_rect, radius::FIELD, p.surface);
-    c.stroke_rounded_rect(search_rect, radius::FIELD, 0.85, p.hairline_strong);
+    c.stroke_rounded_rect(
+        search_rect,
+        radius::FIELD,
+        if interaction.search_focused { 1.5 } else { 0.85 },
+        if interaction.search_focused {
+            p.canopy
+        } else {
+            p.hairline_strong
+        },
+    );
     // Magnifying glass icon
     c.stroke_circle(search_rect.x + 12.0, search_rect.y + 12.0, 3.8, 1.2, p.ink3);
     c.draw_line(
@@ -763,6 +968,21 @@ pub fn render_history_rgba(state: &HistoryState, theme: ThemeMode) -> (RgbaImage
         1.2,
         p.ink3,
     );
+    if interaction.search_selected_all && !state.query.is_empty() {
+        let sel_w = measure_text(&state.query, type_scale::CALLOUT, FontWeight::Regular, false)
+            .min(search_rect.w - 30.0)
+            .max(4.0);
+        c.fill_rounded_rect(
+            Rect::new(
+                search_rect.x + 22.0,
+                search_rect.y + 4.0,
+                sel_w + 4.0,
+                search_rect.h - 8.0,
+            ),
+            3.0,
+            p.canopy.with_alpha(0.22),
+        );
+    }
     let (search_display, search_col) = if state.query.is_empty() {
         ("Search tasks", p.ink3)
     } else {
@@ -778,17 +998,29 @@ pub fn render_history_rgba(state: &HistoryState, theme: ThemeMode) -> (RgbaImage
         false,
         search_col,
     );
+    if interaction.search_focused && !interaction.search_selected_all {
+        let tw = if state.query.is_empty() {
+            0.0
+        } else {
+            measure_text(&state.query, type_scale::CALLOUT, FontWeight::Regular, false)
+        };
+        let cx = (search_rect.x + 25.0 + tw).min(search_rect.right() - 5.0);
+        c.fill_rect(cx, search_rect.y + 5.0, 1.4, search_rect.h - 10.0, p.canopy);
+    }
     layout.hit_regions.push(HitRegion {
         id: "history:search".into(),
         rect: search_rect,
     });
 
-    // Sidebar grouped task rows
+    // Sidebar grouped task rows (scrollable)
     let selected_task = state.active_detail();
     let selected_id = selected_task.map(|t| t.id.as_str());
     let groups = state.visible_groups();
-    c.set_clip(Some(Rect::new(0.0, 74.0, sb, h - 76.0)));
-    let mut sy = 78.0;
+    let sidebar_viewport = Rect::new(0.0, 74.0, sb, h - 76.0);
+    layout.sidebar_viewport = sidebar_viewport;
+    c.set_clip(Some(sidebar_viewport));
+    let sy_start = 78.0 - interaction.sidebar_scroll;
+    let mut sy = sy_start;
     for (group, items) in groups {
         c.draw_text(
             14.0,
@@ -802,10 +1034,14 @@ pub fn render_history_rgba(state: &HistoryState, theme: ThemeMode) -> (RgbaImage
         sy += 17.0;
         for task in items {
             let row_rect = Rect::new(8.0, sy, sb - 16.0, 38.0);
-            layout.hit_regions.push(HitRegion {
-                id: format!("history:task:{}", task.id),
-                rect: row_rect,
-            });
+            if row_rect.bottom() > sidebar_viewport.y && row_rect.y < sidebar_viewport.bottom() {
+                let visible_y = row_rect.y.max(sidebar_viewport.y);
+                let visible_bottom = row_rect.bottom().min(sidebar_viewport.bottom());
+                layout.hit_regions.push(HitRegion {
+                    id: format!("history:task:{}", task.id),
+                    rect: Rect::new(row_rect.x, visible_y, row_rect.w, (visible_bottom - visible_y).max(0.0)),
+                });
+            }
             let is_selected = selected_id == Some(task.id.as_str());
             if is_selected {
                 c.fill_rounded_rect(row_rect, 7.0, p.canopy_soft);
@@ -852,14 +1088,41 @@ pub fn render_history_rgba(state: &HistoryState, theme: ThemeMode) -> (RgbaImage
         }
         sy += 6.0;
     }
+    layout.sidebar_content_height = (sy - sy_start + 8.0).max(0.0);
+    if layout.sidebar_content_height > sidebar_viewport.h {
+        let track_h = sidebar_viewport.h - 8.0;
+        let thumb_h = ((sidebar_viewport.h / layout.sidebar_content_height) * track_h).clamp(24.0, track_h);
+        let max_scroll = (layout.sidebar_content_height - sidebar_viewport.h).max(1.0);
+        let ratio = (interaction.sidebar_scroll / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = sidebar_viewport.y + 4.0 + ratio * (track_h - thumb_h);
+        c.fill_rounded_rect(
+            Rect::new(sb - 6.0, thumb_y, 3.5, thumb_h),
+            1.75,
+            p.ink3.with_alpha(0.35),
+        );
+    }
     c.set_clip(None);
 
-    // 2. Detail pane (`550px`)
+    // 2. Detail pane (`550px`, scrollable)
+    let detail_viewport = Rect::new(sb + 1.0, 1.0, w - sb - 2.0, h - 2.0);
+    layout.detail_viewport = detail_viewport;
     let dx = sb + 20.0; // 250
     let dw = w - sb - 40.0; // 510
+    c.set_clip(Some(detail_viewport));
     if let Some(task) = selected_task {
-        draw_history_detail(&mut c, task, state, &p, dx, 20.0, dw, &mut layout);
+        let dy_start = 20.0 - interaction.detail_scroll;
+        let dy_end = draw_history_detail(&mut c, task, state, &p, dx, dy_start, dw, &mut layout);
+        layout.detail_content_height = (dy_end - dy_start + 36.0).max(0.0);
+        if layout.detail_content_height > detail_viewport.h {
+            let track_h = detail_viewport.h - 12.0;
+            let thumb_h = ((detail_viewport.h / layout.detail_content_height) * track_h).clamp(28.0, track_h);
+            let max_scroll = (layout.detail_content_height - detail_viewport.h).max(1.0);
+            let ratio = (interaction.detail_scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = detail_viewport.y + 6.0 + ratio * (track_h - thumb_h);
+            c.fill_rounded_rect(Rect::new(w - 8.0, thumb_y, 4.0, thumb_h), 2.0, p.ink3.with_alpha(0.35));
+        }
     } else {
+        layout.detail_content_height = 0.0;
         let msg = state.empty_state_message();
         let tw = measure_text(msg, type_scale::BODY, FontWeight::Regular, false);
         c.draw_text(
@@ -871,6 +1134,16 @@ pub fn render_history_rgba(state: &HistoryState, theme: ThemeMode) -> (RgbaImage
             false,
             p.ink2,
         );
+    }
+    c.set_clip(None);
+
+    // Subtle hover highlight on hovered control (zero pixel diff when hover_id is None).
+    if let Some(hover_id) = interaction.hover_id.as_deref()
+        && let Some(r) = layout.rect_of(hover_id)
+    {
+        let rad = (r.h * 0.25).min(7.0);
+        c.fill_rounded_rect(r, rad, p.canopy.with_alpha(0.08));
+        c.stroke_rounded_rect(r, rad, 1.0, p.canopy.with_alpha(0.45));
     }
 
     c.stroke_rounded_rect(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), radius::WINDOW, 1.0, p.hairline);
@@ -887,7 +1160,7 @@ fn draw_history_detail(
     mut y: f32,
     w: f32,
     layout: &mut HistoryLayout,
-) {
+) -> f32 {
     // Header: Title + metadata line
     c.draw_text_truncated(
         x,
@@ -1051,19 +1324,28 @@ fn draw_history_detail(
 
     // Bottom action buttons: "Replay in Dry-run" and "Copy log"
     y += 16.0;
+    let vp = layout.detail_viewport;
     let replay_btn = Rect::new(x, y, 134.0, 28.0);
     c.draw_button(replay_btn, "Replay in Dry-run", false, false, p);
-    layout.hit_regions.push(HitRegion {
-        id: "history:replay_dry_run".into(),
-        rect: replay_btn,
-    });
+    if replay_btn.bottom() > vp.y && replay_btn.y < vp.bottom() {
+        let vy = replay_btn.y.max(vp.y);
+        let vb = replay_btn.bottom().min(vp.bottom());
+        layout.hit_regions.push(HitRegion {
+            id: "history:replay_dry_run".into(),
+            rect: Rect::new(replay_btn.x, vy, replay_btn.w, (vb - vy).max(0.0)),
+        });
+    }
 
     let copy_btn = Rect::new(x + 142.0, y, 88.0, 28.0);
     c.draw_button(copy_btn, "Copy log", false, false, p);
-    layout.hit_regions.push(HitRegion {
-        id: "history:copy_log".into(),
-        rect: copy_btn,
-    });
+    if copy_btn.bottom() > vp.y && copy_btn.y < vp.bottom() {
+        let vy = copy_btn.y.max(vp.y);
+        let vb = copy_btn.bottom().min(vp.bottom());
+        layout.hit_regions.push(HitRegion {
+            id: "history:copy_log".into(),
+            rect: Rect::new(copy_btn.x, vy, copy_btn.w, (vb - vy).max(0.0)),
+        });
+    }
 
     if state.copied_feedback {
         c.draw_text(
@@ -1076,6 +1358,7 @@ fn draw_history_detail(
             p.landed,
         );
     }
+    y + 28.0
 }
 
 /// Renders a crisp `780x520` Light or Dark PNG of the History window.
