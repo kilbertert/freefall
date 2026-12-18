@@ -19,6 +19,7 @@ from freefall.types import Frame
 OR_KEY = "sk-or-v1-" + "0a" * 16  # synthetic keys, built at runtime
 ODD_KEY = "zz9plural-z-alpha-synthetic-777"  # no known shape: only caught as a configured value
 GOOGLE_KEY = "AIza" + "S" * 35
+GOOGLE_AQ_KEY = "AQ." + "A" * 36
 
 
 @pytest.fixture
@@ -58,11 +59,12 @@ def test_json_message_echoing_the_key_is_scrubbed(keys, mock):
 def test_plain_text_body_echoing_headers_and_query_is_scrubbed(keys, mock):
     body = (
         f"502 Bad Gateway\nGET /v1/chat?key={GOOGLE_KEY}&alt=sse\n"
+        f"x-goog-api-key: {GOOGLE_AQ_KEY}\n"
         f"Authorization: Bearer {OR_KEY}\nx-api-key: {ODD_KEY}\n"
     )
     mock(lambda r: httpx.Response(502, content=body.encode(), headers={"content-type": "text/plain"}))
     msg = fail_with(get_provider("openrouter:x/y", Config()))
-    for secret in (OR_KEY, ODD_KEY, GOOGLE_KEY):
+    for secret in (OR_KEY, ODD_KEY, GOOGLE_KEY, GOOGLE_AQ_KEY):
         assert secret not in msg
     assert "HTTP 502" in msg and "502 Bad Gateway" in msg and "alt=sse" in msg
     assert "Bearer [redacted]" in msg and "key=[redacted]" in msg

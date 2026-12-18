@@ -799,7 +799,7 @@ fn match_prefixed_token(bytes: &[u8], i: usize) -> Option<usize> {
             return Some(i + 4 + n);
         }
     }
-    // #12: \bAIza[0-9A-Za-z_\-]{30,}
+    // #12: \b(?:AIza|AQ\.)[0-9A-Za-z_\-]{30,}
     if rest.starts_with(b"AIza") {
         let n = rest[4..]
             .iter()
@@ -807,6 +807,15 @@ fn match_prefixed_token(bytes: &[u8], i: usize) -> Option<usize> {
             .count();
         if n >= 30 {
             return Some(i + 4 + n);
+        }
+    }
+    if rest.starts_with(b"AQ.") {
+        let n = rest[3..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'-')
+            .count();
+        if n >= 30 {
+            return Some(i + 3 + n);
         }
     }
     // #13: \beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}
@@ -1023,4 +1032,19 @@ fn on_off(b: bool) -> &'static str {
 
 fn yes_no(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
+}
+
+#[cfg(test)]
+mod aq_redact_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_google_aq_api_keys() {
+        let synthetic = format!("AQ.{}", "A".repeat(36));
+        let msg = format!("provider error key={synthetic} status=403");
+        let out = redact_prefixed_tokens(&msg);
+        assert!(!out.contains(&synthetic), "got: {out}");
+        assert!(out.contains("[redacted]"), "got: {out}");
+        assert!(out.contains("status=403"), "got: {out}");
+    }
 }

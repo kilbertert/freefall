@@ -24,9 +24,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTextPattern,
+    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, UIA_ButtonControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId,
+    UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
@@ -34,9 +35,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW,
-    GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
+    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GUITHREADINFO, GWL_STYLE, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId, IsWindow,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
 };
 use windows::core::BSTR;
 
@@ -47,9 +49,10 @@ use crate::keys::{self, EXTRA_INFO, Record};
 use crate::open_target;
 use crate::winlist;
 
-/// Win32 Edit/RichEdit message & style constants for Background `TextFieldOps`.
+/// Win32 Edit/RichEdit & Button message/style constants for Background ops.
 const EM_REPLACESEL: u32 = 0x00C2;
 const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+const BM_CLICK: u32 = 0x00F5;
 const ES_PASSWORD: u32 = 0x0020;
 const ES_READONLY: u32 = 0x0800;
 const FIELD_MSG_TIMEOUT_MS: u32 = 200;
@@ -70,6 +73,11 @@ pub struct WinInput {
     held_layout: keys::HeldLayout<HKL>,
     /// Bound app instance in Private mode (`None` in full-screen sessions).
     bound: Option<TargetBinding>,
+    /// Last resolved target app in full-screen Background mode (1:1 with macOS `lastPID`).
+    last_bg_target: Option<TargetBinding>,
+    /// Last child control HWND clicked in Background mode so follow-up typing
+    /// reaches it even while the target window stays unfocused in the background.
+    last_bg_hwnd: Option<isize>,
     /// One-shot `SelectedAll` tracker across sequential commands (spec §8.3).
     select_all: SelectAllFlow,
     /// Lazily created UIA client for Background `TextFieldOps`.
@@ -106,6 +114,49 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
 }
 
+/// Hit-test `screen`, looking past Freefall's own click-through overlay
+/// windows (`WS_EX_TRANSPARENT` is only skipped by `WindowFromPoint` on the
+/// overlay's own thread) while still honoring interactive pill hit rects.
+fn window_at_point(screen: POINT) -> HWND {
+    // SAFETY: read-only Win32 point hit-test.
+    let h = unsafe { WindowFromPoint(screen) };
+    let snap = background::own_window_snapshot();
+    if !h.0.is_null() && !snap.click_through.contains(&(h.0 as isize)) {
+        return h;
+    }
+    let px = screen.x as f64;
+    let py = screen.y as f64;
+    if snap
+        .taking_clicks
+        .iter()
+        .any(|r| px >= r[0] && px <= r[0] + r[2] && py >= r[1] && py <= r[1] + r[3])
+    {
+        return h;
+    }
+    for w in probe::raw_windows() {
+        if !w.visible || w.cloaked || w.iconic || snap.click_through.contains(&w.hwnd) {
+            continue;
+        }
+        if screen.x >= w.bounds[0] && screen.x < w.bounds[2] && screen.y >= w.bounds[1] && screen.y < w.bounds[3] {
+            let mut cur = probe::hwnd(w.hwnd);
+            for _ in 0..32 {
+                let mut client = screen;
+                // SAFETY: valid live HWND from EnumWindows and stack POINT.
+                let next = unsafe {
+                    let _ = ScreenToClient(cur, &mut client);
+                    ChildWindowFromPointEx(cur, client, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+                };
+                if next.0.is_null() || next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            return cur;
+        }
+    }
+    h
+}
+
 /// The window is the bound instance's (same pid, same start time). Handles both
 /// classic Win32 windows/child controls and Store app `ApplicationFrameWindow`s.
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
@@ -116,11 +167,12 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
     pid_ok && probe::start_time(target.pid) == Some(target.start_time)
 }
 
-/// The target's control that takes keys: the thread's focus window; when
-/// that is null (the app is in the background, so Windows reports no
-/// focus), the caret's window, then the thread's active window, then the
-/// topmost window. Each candidate must belong to the target.
-fn focus_window(target: TargetBinding) -> Result<HWND, String> {
+/// The target's control that takes keys: the thread's focus or caret window;
+/// when both are null (the app is in the background, so Windows reports no
+/// focus), the last clicked child control of `target` if still live, then the
+/// thread's active window, then the topmost window. Each candidate must belong
+/// to the target.
+fn focus_window_with_fallback(target: TargetBinding, last_hwnd: Option<isize>) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
         .last()
@@ -135,12 +187,26 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        let candidates = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize)
+        let (focus_caret, active) = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
+            (
+                [gui.hwndFocus.0 as isize, gui.hwndCaret.0 as isize],
+                gui.hwndActive.0 as isize,
+            )
         } else {
-            [0; 3]
+            ([0; 2], 0)
         };
-        let h = probe::hwnd(winlist::first_window(&candidates, top.0 as isize));
+        let chosen = if focus_caret[0] != 0 || focus_caret[1] != 0 {
+            winlist::first_window(&focus_caret, top.0 as isize)
+        } else if let Some(raw) = last_hwnd
+            && raw != 0
+            && IsWindow(Some(probe::hwnd(raw))).as_bool()
+            && owned_by(probe::hwnd(raw), target)
+        {
+            raw
+        } else {
+            winlist::first_window(&[active], top.0 as isize)
+        };
+        let h = probe::hwnd(chosen);
         if !owned_by(h, target) {
             return Err("off_target_window".into());
         }
@@ -156,11 +222,6 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Background `TextFieldOps` (spec §8.3: verified Ctrl+A + in-place replace)
 // ---------------------------------------------------------------------------
-
-fn is_edit_class(class: &str) -> bool {
-    let low = class.to_ascii_lowercase();
-    low == "edit" || low.contains("richedit")
-}
 
 fn send_timeout(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<usize> {
     let mut out = 0usize;
@@ -186,21 +247,31 @@ fn send_timeout(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<usize
 struct WinTextField {
     target: TargetBinding,
     hwnd: HWND,
+    last_hwnd: Option<isize>,
     is_edit: bool,
     uia_el: Option<IUIAutomationElement>,
 }
 
 impl WinTextField {
-    fn open(uia: Option<&IUIAutomation>, target: TargetBinding, hwnd: HWND) -> Self {
-        let is_edit = is_edit_class(&probe::class_name(hwnd));
+    fn open(uia: Option<&IUIAutomation>, target: TargetBinding, hwnd: HWND, last_hwnd: Option<isize>) -> Self {
+        let is_edit = background::is_edit_class(&probe::class_name(hwnd));
         // SAFETY: UIA lookup on a live window handle owned by `target`.
         let uia_el = uia.and_then(|u| unsafe { u.ElementFromHandle(hwnd) }.ok());
         Self {
             target,
             hwnd,
+            last_hwnd,
             is_edit,
             uia_el,
         }
+    }
+
+    fn insert_text_edit(&mut self, text: &str) -> bool {
+        if self.is_secure() || !self.is_edit {
+            return false;
+        }
+        let wide: Vec<u16> = OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect();
+        send_timeout(self.hwnd, EM_REPLACESEL, 1, wide.as_ptr() as isize).is_some()
     }
 
     fn value_pattern(&self) -> Option<IUIAutomationValuePattern> {
@@ -275,7 +346,7 @@ impl TextFieldOps for WinTextField {
             && start_time == self.target.start_time
             && hwnd == self.hwnd.0 as isize
             && owned_by(self.hwnd, self.target)
-            && focus_window(self.target).is_ok_and(|h| h.0 as isize == hwnd)
+            && focus_window_with_fallback(self.target, self.last_hwnd).is_ok_and(|h| h.0 as isize == hwnd)
     }
 
     fn read_value(&self) -> Option<String> {
@@ -412,12 +483,83 @@ impl TextFieldOps for WinTextField {
 }
 
 impl WinInput {
+    /// Resolve the target process for Background mode: strictly `bound` in
+    /// Private mode, or (in FullScreen mode, 1:1 with macOS `Executor.targetPID`)
+    /// the non-Freefall window under the pointer, falling back to `last_bg_target`
+    /// or the foreground non-Freefall window.
+    fn resolve_background_target(
+        &mut self,
+        events: &[PlannedEvent],
+        bound: Option<TargetBinding>,
+    ) -> Result<TargetBinding, String> {
+        if let Some(target) = bound {
+            return Ok(target);
+        }
+        let own = std::process::id();
+        if let Some((x, y)) = background::first_pointer_point(events) {
+            let screen = POINT {
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+            };
+            let h = window_at_point(screen);
+            if h.0.is_null() {
+                return Err("no_target_app".into());
+            }
+            let raw_pid = probe::pid_of(h);
+            let owner_pid = {
+                let o = probe::owner_of(h).0;
+                if o != 0 { o } else { raw_pid }
+            };
+            if owner_pid == 0 || raw_pid == own || owner_pid == own {
+                return Err("no_target_app".into());
+            }
+            let start_time = probe::start_time(owner_pid).ok_or("no_target_app")?;
+            let resolved = TargetBinding {
+                pid: owner_pid,
+                start_time,
+            };
+            if self.last_bg_target != Some(resolved) {
+                self.last_bg_hwnd = None;
+            }
+            self.last_bg_target = Some(resolved);
+            return Ok(resolved);
+        }
+        if let Some(last) = self.last_bg_target
+            && probe::start_time(last.pid) == Some(last.start_time)
+        {
+            return Ok(last);
+        }
+        // SAFETY: plain read of the foreground window handle.
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() {
+            let raw_pid = probe::pid_of(fg);
+            let owner_pid = {
+                let o = probe::owner_of(fg).0;
+                if o != 0 { o } else { raw_pid }
+            };
+            if owner_pid != 0
+                && raw_pid != own
+                && owner_pid != own
+                && let Some(start_time) = probe::start_time(owner_pid)
+            {
+                let resolved = TargetBinding {
+                    pid: owner_pid,
+                    start_time,
+                };
+                self.last_bg_target = Some(resolved);
+                return Ok(resolved);
+            }
+        }
+        Err("no_target_app".into())
+    }
+
     fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        let last_hwnd = self.last_bg_hwnd;
         match self.select_all.route(events, self.held.is_empty()) {
             BackgroundRoute::SelectAll => {
-                let h = focus_window(target)?;
+                let h = focus_window_with_fallback(target, last_hwnd)?;
                 let uia = self.uia_client().cloned();
-                let mut field = WinTextField::open(uia.as_ref(), target, h);
+                let mut field = WinTextField::open(uia.as_ref(), target, h, last_hwnd);
                 let token = background::verify_select_all(target, h.0 as isize, &mut field)?;
                 self.select_all.arm(token);
                 return Ok("ax-select-all");
@@ -425,7 +567,7 @@ impl WinInput {
             BackgroundRoute::Replace { token, text } => {
                 let h = probe::hwnd(token.hwnd);
                 let uia = self.uia_client().cloned();
-                let mut field = WinTextField::open(uia.as_ref(), target, h);
+                let mut field = WinTextField::open(uia.as_ref(), target, h, last_hwnd);
                 return background::replace_selection(
                     &token,
                     &text,
@@ -439,6 +581,75 @@ impl WinInput {
             BackgroundRoute::Messages => {}
         }
         exec::refused_input(events, &self.held.names(), true)?;
+
+        // AX-first single left-click on enabled buttons (1:1 with macOS `Executor.axClick`):
+        // fires `InvokePattern.Invoke()` / `BM_CLICK` without foreground mouse capture or cursor motion.
+        if self.held.is_empty()
+            && let Some((x, y)) = background::single_left_click_point(events)
+        {
+            let screen = POINT {
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+            };
+            let h = window_at_point(screen);
+            if !owned_by(h, target) {
+                return Err("off_target_window".into());
+            }
+            self.last_bg_hwnd = Some(h.0 as isize);
+            let uia = self.uia_client().cloned();
+            if let Some(u) = uia.as_ref()
+                && let Ok(el) = unsafe { u.ElementFromHandle(h) }
+                && unsafe { el.CurrentProcessId() }.ok() == Some(target.pid as i32)
+                && unsafe { el.CurrentControlType() }.ok() == Some(UIA_ButtonControlTypeId)
+                && unsafe { el.CurrentIsEnabled() }.map(|b| b.as_bool()) == Ok(true)
+                && let Ok(invoke) = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+                && unsafe { invoke.Invoke() }.is_ok()
+            {
+                return Ok("ax-press");
+            }
+            if background::is_button_class(&probe::class_name(h))
+                && unsafe { IsWindowEnabled(h).as_bool() }
+                && send_timeout(h, BM_CLICK, 0, 0).is_some()
+            {
+                return Ok("ax-press");
+            }
+        }
+
+        // AX-first Unicode typing on editable non-password controls (1:1 with macOS `Executor.axType`):
+        // uses `EM_REPLACESEL` / UIA `ValuePattern.SetValue` so inactive background controls accept text reliably.
+        if self.held.is_empty()
+            && let Some(text) = background::single_unicode_type(events)
+            && !text.chars().any(|c| matches!(c, '\n' | '\r' | '\t'))
+            && let Ok(h) = focus_window_with_fallback(target, self.last_bg_hwnd)
+        {
+            let uia = self.uia_client().cloned();
+            let mut field = WinTextField::open(uia.as_ref(), target, h, self.last_bg_hwnd);
+            if !field.is_secure() && field.is_editable() {
+                let before = field.read_value().unwrap_or_default();
+                if field.is_edit && field.insert_text_edit(text) {
+                    if field
+                        .read_value()
+                        .is_some_and(|after| background::did_ax_insert(text, &before, &after, false))
+                    {
+                        return Ok("ax-insert");
+                    }
+                } else if field.has_writable_value_pattern() {
+                    let next = if (before == "\n" || before == "\r\n") && !text.starts_with('\n') {
+                        text.to_string()
+                    } else {
+                        format!("{before}{text}")
+                    };
+                    if field.set_value(&next)
+                        && field
+                            .read_value()
+                            .is_some_and(|after| background::did_ax_insert(text, &before, &after, true))
+                    {
+                        return Ok("ax-value");
+                    }
+                }
+            }
+        }
+
         let msgs = background::messages(events)?;
         let mut focus: Option<HWND> = None;
         for m in msgs {
@@ -448,10 +659,15 @@ impl WinInput {
                         x: x.floor() as i32,
                         y: y.floor() as i32,
                     };
-                    // SAFETY: plain queries; the result is checked before use.
-                    let h = unsafe { WindowFromPoint(screen) };
+                    let h = window_at_point(screen);
                     if !owned_by(h, target) {
                         return Err("off_target_window".into());
+                    }
+                    if matches!(
+                        msg,
+                        background::WM_LBUTTONDOWN | background::WM_RBUTTONDOWN | background::WM_MBUTTONDOWN
+                    ) {
+                        self.last_bg_hwnd = Some(h.0 as isize);
                     }
                     let mut client = screen;
                     // SAFETY: valid window and out pointer.
@@ -465,8 +681,7 @@ impl WinInput {
                         x: x.floor() as i32,
                         y: y.floor() as i32,
                     };
-                    // SAFETY: as above.
-                    let h = unsafe { WindowFromPoint(screen) };
+                    let h = window_at_point(screen);
                     if !owned_by(h, target) {
                         return Err("off_target_window".into());
                     }
@@ -480,7 +695,7 @@ impl WinInput {
                 Msg::Key { msg, vk } => {
                     let h = match focus {
                         Some(h) => h,
-                        None => *focus.insert(focus_window(target)?),
+                        None => *focus.insert(focus_window_with_fallback(target, self.last_bg_hwnd)?),
                     };
                     // SAFETY: a pure mapping call.
                     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
@@ -490,7 +705,7 @@ impl WinInput {
                 Msg::Char { unit } => {
                     let h = match focus {
                         Some(h) => h,
-                        None => *focus.insert(focus_window(target)?),
+                        None => *focus.insert(focus_window_with_fallback(target, self.last_bg_hwnd)?),
                     };
                     post(h, background::WM_CHAR, unit as usize, 1)?;
                 }
@@ -675,6 +890,10 @@ impl Input for WinInput {
         "win32"
     }
 
+    fn supports_unbound_background(&self) -> bool {
+        true
+    }
+
     fn post(
         &mut self,
         events: &[PlannedEvent],
@@ -682,7 +901,10 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => self.background(events, target.ok_or("no_target_app")?),
+            Mode::Background => {
+                let resolved = self.resolve_background_target(events, target)?;
+                self.background(events, resolved)
+            }
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
@@ -694,11 +916,13 @@ impl Input for WinInput {
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
         self.select_all.clear();
+        self.last_bg_hwnd = None;
         self.release_with(keys::release_records)
     }
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.select_all.clear();
+        self.last_bg_hwnd = None;
         self.release_with(keys::let_go_records)
     }
 

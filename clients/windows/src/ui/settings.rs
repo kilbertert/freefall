@@ -2403,6 +2403,10 @@ impl SettingsState {
                 let spec = provider_spec(&name);
                 self.provider = spec.name.into();
                 self.model = spec.default_model.into();
+                if let Some(acct) = spec.key_account {
+                    self.key_account = acct.into();
+                    self.key_draft = KeychainDraft::default();
+                }
                 if spec.scripted() && self.mode != InputMode::Guide {
                     self.mode = InputMode::DryRun;
                 }
@@ -3129,6 +3133,90 @@ impl SettingsState {
             "models:model" => {
                 self.focus_field(Some(SettingsTextField::Model));
                 Vec::new()
+            }
+            "models:provider" => {
+                self.focus_field(None);
+                let choices: Vec<&str> = PROVIDERS
+                    .iter()
+                    .filter(|p| p.name != "ChatGPT plan")
+                    .map(|p| p.name)
+                    .collect();
+                let idx = choices
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(&self.provider))
+                    .map(|i| (i + 1) % choices.len())
+                    .unwrap_or(0);
+                let next = choices[idx].to_string();
+                self.apply(SettingsAction::SetProvider(next))
+            }
+            "models:key_account" => {
+                self.focus_field(None);
+                let idx = KEY_ACCOUNTS
+                    .iter()
+                    .position(|a| *a == self.key_account)
+                    .map(|i| (i + 1) % KEY_ACCOUNTS.len())
+                    .unwrap_or(0);
+                self.apply(SettingsAction::SelectKeyAccount(KEY_ACCOUNTS[idx].to_string()))
+            }
+            "voice:microphone" => {
+                self.focus_field(None);
+                let mut choices: Vec<Option<String>> = vec![None];
+                for m in &self.microphones {
+                    choices.push(Some(m.uid.clone()));
+                }
+                let idx = choices
+                    .iter()
+                    .position(|u| u == &self.microphone_uid)
+                    .map(|i| (i + 1) % choices.len())
+                    .unwrap_or(0);
+                self.apply(SettingsAction::SetMicrophone(choices[idx].clone()))
+            }
+            "voice:live_provider" => {
+                self.focus_field(None);
+                if self.live_blocked_by_local_voice() {
+                    return Vec::new();
+                }
+                let idx = LIVE_PROVIDERS
+                    .iter()
+                    .position(|(k, _)| *k == self.live_provider)
+                    .map(|i| (i + 1) % LIVE_PROVIDERS.len())
+                    .unwrap_or(0);
+                self.apply(SettingsAction::SetLiveProvider(LIVE_PROVIDERS[idx].0.to_string()))
+            }
+            "voice:voice_name" => {
+                self.focus_field(None);
+                let mut choices: Vec<String> = vec![String::new()];
+                match self.voice_engine {
+                    TtsEngine::System => {
+                        for (id, _) in &self.system_voices {
+                            choices.push(id.clone());
+                        }
+                    }
+                    TtsEngine::OpenAi => {
+                        for name in ["alloy", "ash", "coral", "nova", "sage", "verse"] {
+                            choices.push(name.to_string());
+                        }
+                    }
+                }
+                let idx = choices
+                    .iter()
+                    .position(|v| *v == self.voice_name)
+                    .map(|i| (i + 1) % choices.len())
+                    .unwrap_or(0);
+                self.apply(SettingsAction::SetVoiceName(choices[idx].clone()))
+            }
+            "privacy:private_app" => {
+                self.focus_field(None);
+                let choices = self.private_app_choices();
+                if choices.is_empty() {
+                    return Vec::new();
+                }
+                let idx = choices
+                    .iter()
+                    .position(|a| *a == self.private_app)
+                    .map(|i| (i + 1) % choices.len())
+                    .unwrap_or(0);
+                self.apply(SettingsAction::SetPrivateApp(choices[idx].clone()))
             }
             "models:decider_model" => {
                 self.focus_field(Some(SettingsTextField::DeciderModel));
@@ -3969,7 +4057,12 @@ fn draw_voice_pane(
             .map(|(_, v)| *v)
             .unwrap_or(s.live_provider.as_str())
     };
-    c.draw_picker(Rect::new(x + 122.0, ry, 180.0, 21.0), live_label, p);
+    let live_picker = Rect::new(x + 122.0, ry, 180.0, 21.0);
+    c.draw_picker(live_picker, live_label, p);
+    layout.hit_regions.push(HitRegion {
+        id: "voice:live_provider".into(),
+        rect: live_picker,
+    });
     let lang_rect = Rect::new(x + 310.0, ry, w - 322.0, 21.0);
     let lang_focused = s.focused_field == Some(SettingsTextField::SttLanguage);
     if lang_focused {
@@ -4159,7 +4252,12 @@ fn draw_voice_pane(
     } else {
         s.voice_name.clone()
     };
-    c.draw_picker(Rect::new(x + 64.0, ry, 174.0, 21.0), &voice_display, p);
+    let voice_picker = Rect::new(x + 64.0, ry, 174.0, 21.0);
+    c.draw_picker(voice_picker, &voice_display, p);
+    layout.hit_regions.push(HitRegion {
+        id: "voice:voice_name".into(),
+        rect: voice_picker,
+    });
     c.draw_text(
         x + 246.0,
         ry + 4.0,
@@ -4208,7 +4306,12 @@ fn draw_models_pane(
         false,
         p.ink,
     );
-    c.draw_picker(Rect::new(x + 132.0, ry, 126.0, 23.0), &s.provider, p);
+    let provider_picker = Rect::new(x + 132.0, ry, 126.0, 23.0);
+    c.draw_picker(provider_picker, &s.provider, p);
+    layout.hit_regions.push(HitRegion {
+        id: "models:provider".into(),
+        rect: provider_picker,
+    });
     let model_rect = Rect::new(x + 266.0, ry, w - 278.0, 23.0);
     let model_focused = s.focused_field == Some(SettingsTextField::Model);
     c.draw_text_field_interactive(
@@ -4345,7 +4448,12 @@ fn draw_models_pane(
         false,
         p.ink,
     );
-    c.draw_picker(Rect::new(x + 104.0, ry, w - 116.0, 23.0), &s.key_account, p);
+    let account_picker = Rect::new(x + 104.0, ry, w - 116.0, 23.0);
+    c.draw_picker(account_picker, &s.key_account, p);
+    layout.hit_regions.push(HitRegion {
+        id: "models:key_account".into(),
+        rect: account_picker,
+    });
 
     ry += 30.0;
     draw_row_divider(c, p, x, ry, w);
@@ -4852,7 +4960,12 @@ fn draw_privacy_pane(
         } else {
             s.private_app.as_str()
         };
-        c.draw_picker(Rect::new(x + 124.0, ry, w - 136.0, 22.0), picked, p);
+        let app_picker = Rect::new(x + 124.0, ry, w - 136.0, 22.0);
+        c.draw_picker(app_picker, picked, p);
+        layout.hit_regions.push(HitRegion {
+            id: "privacy:private_app".into(),
+            rect: app_picker,
+        });
         ry += 28.0;
     }
     c.draw_text_wrapped(
@@ -7162,6 +7275,72 @@ impl<'a> BitWriter<'a> {
             self.out.push((self.buf & 0xFF) as u8);
             self.buf = 0;
             self.nbits = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod picker_click_tests {
+    use super::*;
+
+    #[test]
+    fn clicking_provider_picker_cycles_to_gemini_and_syncs_key_account() {
+        let mut s = SettingsState {
+            pane: SettingsPane::Models,
+            ..Default::default()
+        };
+        assert_eq!(s.provider, "OpenAI");
+        assert_eq!(s.key_account, "OPENAI_API_KEY");
+
+        let (_img, layout) = render_settings_rgba(&s, ThemeMode::Dark);
+        let provider_hit = layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "models:provider")
+            .expect("models:provider hit region must exist");
+        let cx = provider_hit.rect.x + provider_hit.rect.w * 0.5;
+        let cy = provider_hit.rect.y + provider_hit.rect.h * 0.5;
+
+        // OpenAI -> Anthropic -> Gemini
+        let eff1 = s.on_mouse_down(cx, cy, &layout);
+        assert_eq!(s.provider, "Anthropic");
+        assert_eq!(s.key_account, "ANTHROPIC_API_KEY");
+        assert!(eff1.contains(&SettingsEffect::BrainSettingsChanged));
+
+        let eff2 = s.on_mouse_down(cx, cy, &layout);
+        assert_eq!(s.provider, "Gemini");
+        assert_eq!(s.model, "gemini-3.1-flash-lite");
+        assert_eq!(s.key_account, "GEMINI_API_KEY");
+        assert!(eff2.contains(&SettingsEffect::BrainSettingsChanged));
+    }
+
+    #[test]
+    fn clicking_key_account_and_voice_pickers_cycles_cleanly() {
+        let mut s = SettingsState {
+            pane: SettingsPane::Models,
+            ..Default::default()
+        };
+        let (_img, layout) = render_settings_rgba(&s, ThemeMode::Dark);
+        let acct_hit = layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "models:key_account")
+            .expect("models:key_account hit region must exist");
+        let before = s.key_account.clone();
+        let _ = s.on_mouse_down(
+            acct_hit.rect.x + acct_hit.rect.w * 0.5,
+            acct_hit.rect.y + acct_hit.rect.h * 0.5,
+            &layout,
+        );
+        assert_ne!(s.key_account, before);
+
+        s.pane = SettingsPane::Voice;
+        let (_img, vlayout) = render_settings_rgba(&s, ThemeMode::Dark);
+        for id in ["voice:microphone", "voice:live_provider", "voice:voice_name"] {
+            assert!(
+                vlayout.hit_regions.iter().any(|r| r.id == id),
+                "missing hit region {id}"
+            );
         }
     }
 }

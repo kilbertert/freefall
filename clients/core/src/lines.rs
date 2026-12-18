@@ -233,6 +233,30 @@ fn combo(rest: &str) -> Result<Vec<String>, String> {
     Ok(keys)
 }
 
+/// Draw verbs (`x-draw` in protocol/freefall-protocol.v1.json and docs/draw.md)
+/// that the brain sends on `computer.commands` when the client advertises `draw`.
+pub fn is_draw_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "box"
+            | "highlight"
+            | "circle"
+            | "ellipse"
+            | "line"
+            | "arrow"
+            | "stroke"
+            | "step"
+            | "label"
+            | "card"
+            | "text"
+            | "pen"
+            | "marker"
+            | "erase"
+            | "clear"
+            | "answer"
+    )
+}
+
 /// Other names the brain accepts for a verb and sends on unchanged.
 fn canonical(verb: &str) -> &str {
     match verb {
@@ -243,6 +267,13 @@ fn canonical(verb: &str) -> &str {
         "sleep" => "wait",
         "finish" => "done",
         "write" => "type",
+        "rect" | "rectangle" => "box",
+        "oval" => "ellipse",
+        "polyline" => "stroke",
+        "highlighter" => "marker",
+        "badge" => "step",
+        "eraser" => "erase",
+        "callout" => "card",
         v => v,
     }
 }
@@ -358,7 +389,23 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Copy { x, y, w, h }
         }
+        "ink" => {
+            let sub_end = rest
+                .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+                .unwrap_or(rest.len());
+            let (sub_word, sub_rest) = rest.split_at(sub_end);
+            if sub_word.is_empty() || sub_rest.starts_with(is_word) {
+                return Err("unknown ink shape".into());
+            }
+            let sub_lower = sub_word.to_ascii_lowercase();
+            let sub = canonical(&sub_lower);
+            if !is_draw_verb(sub) {
+                return Err(format!("unknown ink shape {sub}"));
+            }
+            Line::NoInput { verb: sub.into() }
+        }
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
+        v if is_draw_verb(v) => Line::NoInput { verb: v.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
     })
@@ -552,5 +599,34 @@ mod tests {
         }
         let long = format!("type \"{}\"", "a".repeat(MAX_TYPE_CHARS + 1));
         assert!(parse(&long).is_err());
+    }
+
+    #[test]
+    fn parses_answer_and_draw_verbs() {
+        for (line, expected) in [
+            (r#"answer "The Build Code is CANOPY-26300.""#, "answer"),
+            (r#"answer: "Port 8765""#, "answer"),
+            (r#"answer #2 "Found it""#, "answer"),
+            (r#"box 10 20 30 40 "Button""#, "box"),
+            ("rect 10 20 30 40", "box"),
+            ("circle 50 60 20", "circle"),
+            ("oval 10 20 30 40", "ellipse"),
+            ("arrow 1 2 3 4", "arrow"),
+            ("highlight 10 20 30 40", "highlight"),
+            ("step 1 10 20", "step"),
+            (r#"label 10 20 "Here""#, "label"),
+            (r#"card 10 20 "Details""#, "card"),
+            ("erase @a1", "erase"),
+            ("clear", "clear"),
+            ("ink circle 50 60 20", "circle"),
+            ("ink clear", "clear"),
+        ] {
+            let parsed = parse(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(parsed, Line::NoInput { verb: expected.into() }, "{line}");
+            assert!(!parsed.posts_input(), "{line}");
+            assert!(is_draw_verb(expected), "{expected}");
+        }
+        assert!(parse("ink").is_err());
+        assert!(parse("ink bogus 1 2").is_err());
     }
 }

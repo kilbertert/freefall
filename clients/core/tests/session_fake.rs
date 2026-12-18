@@ -1761,3 +1761,67 @@ fn private_mode_strips_draw_visible_and_stopped_session_suppresses_confirm_obser
     );
     assert_eq!(*spy_hits.borrow(), 0, "stopped session must not pop up confirm UI");
 }
+
+#[test]
+fn unbound_background_backend_runs_pointer_commands_and_rejects_elements() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use freefall_client_core::backend::Input;
+    use freefall_client_core::plan::PlannedEvent;
+    use freefall_client_core::privacy::TargetBinding;
+
+    struct DynamicBgInput(Rc<RefCell<Vec<usize>>>);
+
+    impl Input for DynamicBgInput {
+        fn name(&self) -> &'static str {
+            "dynamic-bg"
+        }
+
+        fn supports_unbound_background(&self) -> bool {
+            true
+        }
+
+        fn post(
+            &mut self,
+            events: &[PlannedEvent],
+            mode: Mode,
+            target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            assert_eq!(mode, Mode::Background);
+            assert!(target.is_none());
+            self.0.borrow_mut().push(events.len());
+            Ok("pid-events")
+        }
+    }
+
+    let posted = Rc::new(RefCell::new(Vec::new()));
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, _) = fakes::backends(None);
+    backends.input = Box::new(DynamicBgInput(posted.clone()));
+    let mut cfg = ClientConfig::new("freefall-windows/0.3");
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::FullScreen { display: 1 };
+    let mut brain = Brain(brain_end);
+    brain.say(ev::SESSION_CREATED, json!({"session": "s_1", "brain": "freefall/0.3"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect(ev::SESSION_CREATE);
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "click 100 200 left", "frame_seq": 1},
+            {"cmd_id": "c2", "line": "press #1", "frame_seq": 1, "element": {"table": "t1", "n": 1}},
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(r[0]["observed"]["via"], json!("pid-events"));
+    assert_eq!(r[1]["ok"], json!(false));
+    assert_eq!(r[1]["error"], json!("no_target_app"));
+    assert_eq!(posted.borrow().as_slice(), &[3]);
+}

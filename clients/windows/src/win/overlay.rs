@@ -1308,6 +1308,22 @@ impl WinOverlay {
         })
     }
 
+    /// Convert physical virtual-screen pixels (as reported by `WinCapture`) into
+    /// logical overlay DIPs for [`BuddyModel`].
+    pub fn physical_to_logical(&self, x: f64, y: f64) -> Point {
+        self.layout
+            .lock()
+            .map(|l| l.physical_to_logical(x, y))
+            .unwrap_or(Point::new(x, y))
+    }
+
+    /// Convert a physical virtual-screen rectangle into logical overlay DIPs.
+    pub fn physical_rect_to_logical(&self, rect: Rect) -> Rect {
+        let p0 = self.physical_to_logical(rect.x, rect.y);
+        let p1 = self.physical_to_logical(rect.max_x(), rect.max_y());
+        Rect::new(p0.x, p0.y, (p1.x - p0.x).max(1.0), (p1.y - p0.y).max(1.0))
+    }
+
     /// Snapshot of rendered/idle-skipped frame counts and frame render latency percentiles.
     pub fn perf_snapshot(&self) -> OverlayPerfSnapshot {
         self.perf.lock().map(|p| p.overlay_snapshot()).unwrap_or_default()

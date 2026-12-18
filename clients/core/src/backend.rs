@@ -82,6 +82,12 @@ pub trait Accessibility {
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
+    /// True when this backend resolves the target window dynamically at event
+    /// time in full-screen `Mode::Background` (like macOS `Freefall.app`),
+    /// instead of requiring a pre-bound `--private` target.
+    fn supports_unbound_background(&self) -> bool {
+        false
+    }
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(

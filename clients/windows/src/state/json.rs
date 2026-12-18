@@ -92,8 +92,9 @@ impl JsonValue {
         matches!(self, JsonValue::Null)
     }
 
-    /// Parse a JSON document strictly per RFC 8259.
+    /// Parse a JSON document strictly per RFC 8259 (tolerating a leading UTF-8 BOM).
     pub fn parse(input: &str) -> Result<JsonValue, String> {
+        let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         let mut p = Parser {
             bytes: input.as_bytes(),
             pos: 0,
@@ -905,4 +906,16 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("cannot replace {}: {e}", path.display()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod bom_tests {
+    use super::*;
+
+    #[test]
+    fn parses_json_with_leading_utf8_bom() {
+        let v = JsonValue::parse("\u{FEFF}{\"provider\":\"Gemini\",\"ok\":true}").unwrap();
+        assert_eq!(v.get("provider").and_then(JsonValue::as_str), Some("Gemini"));
+        assert_eq!(v.get("ok").and_then(JsonValue::as_bool), Some(true));
+    }
 }
