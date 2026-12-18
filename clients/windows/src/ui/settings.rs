@@ -5392,11 +5392,9 @@ pub(crate) struct Canvas {
 impl Canvas {
     pub fn new(width: u32, height: u32, bg: Rgba) -> Self {
         let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let fill = [bg.r, bg.g, bg.b, bg.a];
         for px in pixels.chunks_exact_mut(4) {
-            px[0] = bg.r;
-            px[1] = bg.g;
-            px[2] = bg.b;
-            px[3] = bg.a;
+            px.copy_from_slice(&fill);
         }
         Self {
             width,
@@ -5419,22 +5417,34 @@ impl Canvas {
     }
 
     #[inline]
-    fn blend_px(&mut self, x: i32, y: i32, color: Rgba, coverage: f32) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
-        }
+    fn clip_bounds(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32, i32, i32) {
+        let mut min_x = x0.max(0);
+        let mut min_y = y0.max(0);
+        let mut max_x = x1.min(self.width as i32);
+        let mut max_y = y1.min(self.height as i32);
         if let Some(cl) = self.clip {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            if fx < cl.x || fx > cl.right() || fy < cl.y || fy > cl.bottom() {
-                return;
-            }
+            min_x = min_x.max((cl.x - 0.5).ceil() as i32);
+            min_y = min_y.max((cl.y - 0.5).ceil() as i32);
+            max_x = max_x.min((cl.right() - 0.5).floor() as i32 + 1);
+            max_y = max_y.min((cl.bottom() - 0.5).floor() as i32 + 1);
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    #[inline]
+    fn blend_px_unclipped(&mut self, x: i32, y: i32, color: Rgba, coverage: f32) {
+        let idx = ((y as u32 * self.width + x as u32) * 4) as usize;
+        if color.a == 255 && coverage >= 0.999 {
+            self.pixels[idx] = color.r;
+            self.pixels[idx + 1] = color.g;
+            self.pixels[idx + 2] = color.b;
+            self.pixels[idx + 3] = 255;
+            return;
         }
         let a = (color.a as f32 / 255.0) * coverage.clamp(0.0, 1.0);
         if a <= 0.001 {
             return;
         }
-        let idx = ((y as u32 * self.width + x as u32) * 4) as usize;
         let inv = 1.0 - a;
         let dr = self.pixels[idx] as f32;
         let dg = self.pixels[idx + 1] as f32;
@@ -5445,27 +5455,81 @@ impl Canvas {
         self.pixels[idx + 3] = 255;
     }
 
+    #[inline]
+    fn fill_span_unclipped(&mut self, y: i32, x0: i32, x1: i32, color: Rgba) {
+        if x0 >= x1 || color.a == 0 {
+            return;
+        }
+        let row_start = ((y as u32 * self.width + x0 as u32) * 4) as usize;
+        let row_end = ((y as u32 * self.width + x1 as u32) * 4) as usize;
+        let slice = &mut self.pixels[row_start..row_end];
+        if color.a == 255 {
+            let fill = [color.r, color.g, color.b, 255];
+            for px in slice.chunks_exact_mut(4) {
+                px.copy_from_slice(&fill);
+            }
+            return;
+        }
+        let a = color.a as f32 / 255.0;
+        let inv = 1.0 - a;
+        let sr = color.r as f32 * a + 0.5;
+        let sg = color.g as f32 * a + 0.5;
+        let sb = color.b as f32 * a + 0.5;
+        for px in slice.chunks_exact_mut(4) {
+            px[0] = (sr + px[0] as f32 * inv).clamp(0.0, 255.0) as u8;
+            px[1] = (sg + px[1] as f32 * inv).clamp(0.0, 255.0) as u8;
+            px[2] = (sb + px[2] as f32 * inv).clamp(0.0, 255.0) as u8;
+            px[3] = 255;
+        }
+    }
+
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
-        let x0 = x.floor().max(0.0) as i32;
-        let y0 = y.floor().max(0.0) as i32;
-        let x1 = (x + w).ceil().min(self.width as f32) as i32;
-        let y1 = (y + h).ceil().min(self.height as f32) as i32;
+        if w <= 0.0 || h <= 0.0 || color.a == 0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.clip_bounds(
+            x.floor() as i32,
+            y.floor() as i32,
+            (x + w).ceil() as i32,
+            (y + h).ceil() as i32,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let ix0 = (x.ceil() as i32).clamp(x0, x1);
+        let ix1 = ((x + w).floor() as i32).clamp(ix0, x1);
         for py in y0..y1 {
             let cy = (py as f32 + 1.0).min(y + h) - (py as f32).max(y);
             if cy <= 0.0 {
                 continue;
             }
-            for px in x0..x1 {
-                let cx = (px as f32 + 1.0).min(x + w) - (px as f32).max(x);
-                if cx > 0.0 {
-                    self.blend_px(px, py, color, cx * cy);
+            if cy >= 0.999 && ix0 < ix1 {
+                for px in x0..ix0 {
+                    let cx = (px as f32 + 1.0).min(x + w) - (px as f32).max(x);
+                    if cx > 0.0 {
+                        self.blend_px_unclipped(px, py, color, cx);
+                    }
+                }
+                self.fill_span_unclipped(py, ix0, ix1, color);
+                for px in ix1..x1 {
+                    let cx = (px as f32 + 1.0).min(x + w) - (px as f32).max(x);
+                    if cx > 0.0 {
+                        self.blend_px_unclipped(px, py, color, cx);
+                    }
+                }
+            } else {
+                for px in x0..x1 {
+                    let cx = (px as f32 + 1.0).min(x + w) - (px as f32).max(x);
+                    if cx > 0.0 {
+                        self.blend_px_unclipped(px, py, color, cx * cy);
+                    }
                 }
             }
         }
     }
 
     pub fn fill_rounded_rect(&mut self, r: Rect, rad: f32, color: Rgba) {
-        if r.w <= 0.0 || r.h <= 0.0 {
+        if r.w <= 0.0 || r.h <= 0.0 || color.a == 0 {
             return;
         }
         let rad = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
@@ -5473,24 +5537,85 @@ impl Canvas {
         let cy = r.y + r.h * 0.5;
         let hx = r.w * 0.5 - rad;
         let hy = r.h * 0.5 - rad;
-        let x0 = (r.x - 1.0).floor().max(0.0) as i32;
-        let y0 = (r.y - 1.0).floor().max(0.0) as i32;
-        let x1 = (r.right() + 1.0).ceil().min(self.width as f32) as i32;
-        let y1 = (r.bottom() + 1.0).ceil().min(self.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_bounds(
+            (r.x - 1.0).floor() as i32,
+            (r.y - 1.0).floor() as i32,
+            (r.right() + 1.0).ceil() as i32,
+            (r.bottom() + 1.0).ceil() as i32,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let limit = rad - 0.5;
+        let solid_x0 = (r.x.ceil() as i32).clamp(x0, x1);
+        let solid_x1 = ((r.right() - 1.0).floor() as i32 + 1).clamp(solid_x0, x1);
+        let flat_x0 = ((r.x + rad - 0.5).ceil() as i32).clamp(x0, x1);
+        let flat_x1 = (((r.right() - rad - 0.5).floor() as i32) + 1).clamp(flat_x0, x1);
         for py in y0..y1 {
             let dy = ((py as f32 + 0.5) - cy).abs() - hy;
-            for px in x0..x1 {
-                let dx = ((px as f32 + 0.5) - cx).abs() - hx;
-                let d = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - rad;
-                if d < 0.5 {
-                    self.blend_px(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+            if dy <= 0.0 && dy <= limit {
+                for px in x0..solid_x0 {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let d = dx.max(0.0) + dx.max(dy).min(0.0) - rad;
+                    if d < 0.5 {
+                        self.blend_px_unclipped(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+                    }
+                }
+                self.fill_span_unclipped(py, solid_x0, solid_x1, color);
+                for px in solid_x1..x1 {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let d = dx.max(0.0) + dx.max(dy).min(0.0) - rad;
+                    if d < 0.5 {
+                        self.blend_px_unclipped(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+                    }
+                }
+            } else if dy > 0.0 {
+                let dy2 = dy * dy;
+                for px in x0..flat_x0 {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let d = if dx > 0.0 {
+                        (dx * dx + dy2).sqrt() - rad
+                    } else {
+                        dy - rad
+                    };
+                    if d < 0.5 {
+                        self.blend_px_unclipped(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+                    }
+                }
+                let flat_d = dy - rad;
+                if flat_d <= -0.5 {
+                    self.fill_span_unclipped(py, flat_x0, flat_x1, color);
+                } else if flat_d < 0.5 {
+                    let cov = (0.5 - flat_d).clamp(0.0, 1.0);
+                    for px in flat_x0..flat_x1 {
+                        self.blend_px_unclipped(px, py, color, cov);
+                    }
+                }
+                for px in flat_x1..x1 {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let d = if dx > 0.0 {
+                        (dx * dx + dy2).sqrt() - rad
+                    } else {
+                        dy - rad
+                    };
+                    if d < 0.5 {
+                        self.blend_px_unclipped(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+                    }
+                }
+            } else {
+                for px in x0..x1 {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let d = dx.max(0.0) + dx.max(dy).min(0.0) - rad;
+                    if d < 0.5 {
+                        self.blend_px_unclipped(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+                    }
                 }
             }
         }
     }
 
     pub fn stroke_rounded_rect(&mut self, r: Rect, rad: f32, stroke_w: f32, color: Rgba) {
-        if r.w <= 0.0 || r.h <= 0.0 {
+        if r.w <= 0.0 || r.h <= 0.0 || color.a == 0 {
             return;
         }
         let rad = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
@@ -5500,35 +5625,70 @@ impl Canvas {
         let hx = r.w * 0.5 - rad;
         let hy = r.h * 0.5 - rad;
         let pad = half + 1.5;
-        let x0 = (r.x - pad).floor().max(0.0) as i32;
-        let y0 = (r.y - pad).floor().max(0.0) as i32;
-        let x1 = (r.right() + pad).ceil().min(self.width as f32) as i32;
-        let y1 = (r.bottom() + pad).ceil().min(self.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_bounds(
+            (r.x - pad).floor() as i32,
+            (r.y - pad).floor() as i32,
+            (r.right() + pad).ceil() as i32,
+            (r.bottom() + pad).ceil() as i32,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let inner_limit = rad - half - 0.5;
+        let skip_x0 = ((r.x + half).ceil() as i32).clamp(x0, x1);
+        let skip_x1 = (((r.right() - half - 1.0).floor() as i32) + 1).clamp(skip_x0, x1);
         for py in y0..y1 {
             let dy = ((py as f32 + 0.5) - cy).abs() - hy;
-            for px in x0..x1 {
-                let dx = ((px as f32 + 0.5) - cx).abs() - hx;
-                let d = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - rad;
-                let edge = d.abs() - half;
-                if edge < 0.5 {
-                    self.blend_px(px, py, color, (0.5 - edge).clamp(0.0, 1.0));
+            if dy <= 0.0 && dy <= inner_limit {
+                for px in x0..skip_x0 {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let d = dx.max(0.0) + dx.max(dy).min(0.0) - rad;
+                    let edge = d.abs() - half;
+                    if edge < 0.5 {
+                        self.blend_px_unclipped(px, py, color, (0.5 - edge).clamp(0.0, 1.0));
+                    }
+                }
+                for px in skip_x1..x1 {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let d = dx.max(0.0) + dx.max(dy).min(0.0) - rad;
+                    let edge = d.abs() - half;
+                    if edge < 0.5 {
+                        self.blend_px_unclipped(px, py, color, (0.5 - edge).clamp(0.0, 1.0));
+                    }
+                }
+            } else {
+                let dy_pos = dy.max(0.0);
+                let dy2 = dy_pos * dy_pos;
+                for px in x0..x1 {
+                    let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+                    let dx_pos = dx.max(0.0);
+                    let d = (dx_pos * dx_pos + dy2).sqrt() + dx.max(dy).min(0.0) - rad;
+                    let edge = d.abs() - half;
+                    if edge < 0.5 {
+                        self.blend_px_unclipped(px, py, color, (0.5 - edge).clamp(0.0, 1.0));
+                    }
                 }
             }
         }
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, rad: f32, color: Rgba) {
-        let x0 = (cx - rad - 1.0).floor().max(0.0) as i32;
-        let y0 = (cy - rad - 1.0).floor().max(0.0) as i32;
-        let x1 = (cx + rad + 1.0).ceil().min(self.width as f32) as i32;
-        let y1 = (cy + rad + 1.0).ceil().min(self.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_bounds(
+            (cx - rad - 1.0).floor() as i32,
+            (cy - rad - 1.0).floor() as i32,
+            (cx + rad + 1.0).ceil() as i32,
+            (cy + rad + 1.0).ceil() as i32,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for py in y0..y1 {
             let dy = (py as f32 + 0.5) - cy;
             for px in x0..x1 {
                 let dx = (px as f32 + 0.5) - cx;
-                let d = dx.hypot(dy) - rad;
+                let d = fast_hypot(dx, dy) - rad;
                 if d < 0.5 {
-                    self.blend_px(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+                    self.blend_px_unclipped(px, py, color, (0.5 - d).clamp(0.0, 1.0));
                 }
             }
         }
@@ -5537,17 +5697,22 @@ impl Canvas {
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, rad: f32, stroke_w: f32, color: Rgba) {
         let half = stroke_w * 0.5;
         let pad = rad + half + 1.5;
-        let x0 = (cx - pad).floor().max(0.0) as i32;
-        let y0 = (cy - pad).floor().max(0.0) as i32;
-        let x1 = (cx + pad).ceil().min(self.width as f32) as i32;
-        let y1 = (cy + pad).ceil().min(self.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_bounds(
+            (cx - pad).floor() as i32,
+            (cy - pad).floor() as i32,
+            (cx + pad).ceil() as i32,
+            (cy + pad).ceil() as i32,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for py in y0..y1 {
             let dy = (py as f32 + 0.5) - cy;
             for px in x0..x1 {
                 let dx = (px as f32 + 0.5) - cx;
-                let d = (dx.hypot(dy) - rad).abs() - half;
+                let d = (fast_hypot(dx, dy) - rad).abs() - half;
                 if d < 0.5 {
-                    self.blend_px(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+                    self.blend_px_unclipped(px, py, color, (0.5 - d).clamp(0.0, 1.0));
                 }
             }
         }
@@ -5556,15 +5721,20 @@ impl Canvas {
     pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, stroke_w: f32, color: Rgba) {
         let half = stroke_w * 0.5;
         let pad = half + 1.5;
-        let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
-        let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
-        let max_x = (x0.max(x1) + pad).ceil().min(self.width as f32) as i32;
-        let max_y = (y0.max(y1) + pad).ceil().min(self.height as f32) as i32;
+        let (min_x, min_y, max_x, max_y) = self.clip_bounds(
+            (x0.min(x1) - pad).floor() as i32,
+            (y0.min(y1) - pad).floor() as i32,
+            (x0.max(x1) + pad).ceil() as i32,
+            (y0.max(y1) + pad).ceil() as i32,
+        );
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
         for py in min_y..max_y {
             for px in min_x..max_x {
                 let d = dist_to_segment(px as f32 + 0.5, py as f32 + 0.5, x0, y0, x1, y1) - half;
                 if d < 0.5 {
-                    self.blend_px(px, py, color, (0.5 - d).clamp(0.0, 1.0));
+                    self.blend_px_unclipped(px, py, color, (0.5 - d).clamp(0.0, 1.0));
                 }
             }
         }
@@ -5582,29 +5752,34 @@ impl Canvas {
         let hy = r.h * 0.5 - rad;
         let bg = p.hold.with_alpha(0.25);
         let stripe = p.hold;
-        let x0 = (r.x - 1.0).floor().max(0.0) as i32;
-        let y0 = (r.y - 1.0).floor().max(0.0) as i32;
-        let x1 = (r.right() + 1.0).ceil().min(self.width as f32) as i32;
-        let y1 = (r.bottom() + 1.0).ceil().min(self.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_bounds(
+            (r.x - 1.0).floor() as i32,
+            (r.y - 1.0).floor() as i32,
+            (r.right() + 1.0).ceil() as i32,
+            (r.bottom() + 1.0).ceil() as i32,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for py in y0..y1 {
             let fy = py as f32 + 0.5;
             let dy = (fy - cy).abs() - hy;
             for px in x0..x1 {
                 let fx = px as f32 + 0.5;
                 let dx = (fx - cx).abs() - hx;
-                let d = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - rad;
+                let d = fast_hypot(dx.max(0.0), dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
                 let mask = (0.5 - d).clamp(0.0, 1.0);
                 if mask <= 0.0 {
                     continue;
                 }
-                self.blend_px(px, py, bg, mask);
+                self.blend_px_unclipped(px, py, bg, mask);
                 // Crisp 45-degree amber stripes spaced every 5 px
                 let u = ((fx - r.x) + (fy - r.y)).rem_euclid(5.0);
                 let sd = u.min(5.0 - u);
                 let perp = sd * std::f32::consts::FRAC_1_SQRT_2;
                 let line_cov = (0.75 - perp + 0.35).clamp(0.0, 1.0);
                 if line_cov > 0.0 {
-                    self.blend_px(px, py, stripe, mask * line_cov);
+                    self.blend_px_unclipped(px, py, stripe, mask * line_cov);
                 }
             }
         }
@@ -5613,15 +5788,20 @@ impl Canvas {
     /// Exact Canopy DropMark teardrop (§2.4: tip `(3,3)`, circle center `(16,16)` r=`9` in 28×28 box).
     pub fn draw_drop_mark(&mut self, x: f32, y: f32, size: f32, p: &Palette) {
         let scale = size / 28.0;
-        let x0 = (x - 1.0).floor().max(0.0) as i32;
-        let y0 = (y - 1.0).floor().max(0.0) as i32;
-        let x1 = (x + size + 1.0).ceil().min(self.width as f32) as i32;
-        let y1 = (y + size + 1.0).ceil().min(self.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_bounds(
+            (x - 1.0).floor() as i32,
+            (y - 1.0).floor() as i32,
+            (x + size + 1.0).ceil() as i32,
+            (y + size + 1.0).ceil() as i32,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for py in y0..y1 {
             let ly = (py as f32 + 0.5 - y) / scale;
             for px in x0..x1 {
                 let lx = (px as f32 + 0.5 - x) / scale;
-                let d_circle = (lx - 16.0).hypot(ly - 16.0) - 9.0;
+                let d_circle = fast_hypot(lx - 16.0, ly - 16.0) - 9.0;
                 let d_tri = sd_triangle(lx, ly, (3.0, 3.0), (18.43, 7.34), (7.34, 18.43));
                 let d = d_circle.min(d_tri) * scale;
                 if d < 0.6 {
@@ -5631,11 +5811,11 @@ impl Canvas {
                     } else {
                         p.canopy.lerp(p.canopy_deep, (t - 0.5) * 2.0)
                     };
-                    self.blend_px(px, py, col, (0.5 - d).clamp(0.0, 1.0));
+                    self.blend_px_unclipped(px, py, col, (0.5 - d).clamp(0.0, 1.0));
                 }
                 let border = (d + 0.5).abs() - 0.55;
                 if border < 0.5 {
-                    self.blend_px(px, py, Rgba::WHITE.with_alpha(0.9), (0.5 - border).clamp(0.0, 1.0));
+                    self.blend_px_unclipped(px, py, Rgba::WHITE.with_alpha(0.9), (0.5 - border).clamp(0.0, 1.0));
                 }
             }
         }
@@ -6094,16 +6274,10 @@ impl Canvas {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_glyph(&mut self, x: f32, y: f32, ch: char, size: f32, weight: FontWeight, mono: bool, color: Rgba) {
-        let stroke = match weight {
-            FontWeight::Regular => (size * 0.056).max(0.56),
-            FontWeight::Medium => (size * 0.066).max(0.66),
-            FontWeight::Semibold => (size * 0.078).max(0.78),
-        };
-        let scale = size / 10.0;
-        let prims = glyph_primitives(ch);
-        if prims.is_empty() {
+        if color.a == 0 {
             return;
         }
+        let scale = size / 10.0;
         let gw = glyph_advance(ch, size, mono);
         let ox = if mono {
             let nat = glyph_natural_width(ch) * scale;
@@ -6111,38 +6285,66 @@ impl Canvas {
         } else {
             x
         };
-        let min_x = (ox - stroke - 1.5).floor().max(0.0) as i32;
-        let min_y = (y - stroke - 1.5).floor().max(0.0) as i32;
-        let max_x = (ox + gw + stroke + 2.0).ceil().min(self.width as f32) as i32;
-        let max_y = (y + size * 1.15 + stroke + 1.5).ceil().min(self.height as f32) as i32;
+        let mut base_x = ox.floor() as i32;
+        let mut sub_x = ((ox - base_x as f32) * 8.0).round() as i32;
+        if sub_x >= 8 {
+            base_x += 1;
+            sub_x = 0;
+        }
+        let mut base_y = y.floor() as i32;
+        let mut sub_y = ((y - base_y as f32) * 8.0).round() as i32;
+        if sub_y >= 8 {
+            base_y += 1;
+            sub_y = 0;
+        }
 
-        for py in min_y..max_y {
-            let fy = py as f32 + 0.5;
-            for px in min_x..max_x {
-                let fx = px as f32 + 0.5;
-                let mut best = f32::INFINITY;
-                for prim in prims {
-                    let d = match *prim {
-                        GPrim::Seg(ax, ay, bx, by) => {
-                            dist_to_segment(fx, fy, ox + ax * scale, y + ay * scale, ox + bx * scale, y + by * scale)
-                                - stroke
-                        }
-                        GPrim::Dot(cx, cy, rm) => {
-                            let d = (fx - (ox + cx * scale)).hypot(fy - (y + cy * scale));
-                            d - stroke * rm
-                        }
-                        GPrim::Arc(cx, cy, rx, ry, a0, a1) => {
-                            dist_to_arc(fx, fy, ox + cx * scale, y + cy * scale, rx * scale, ry * scale, a0, a1)
-                                - stroke
-                        }
-                    };
-                    if d < best {
-                        best = d;
-                    }
-                }
-                if best < 0.55 {
-                    let cov = (0.55 - best).clamp(0.0, 1.0);
-                    self.blend_px(px, py, color, cov);
+        // Fast vertical/horizontal clip reject before cache lookup.
+        let approx_h = (size * 1.25).ceil() as i32 + 4;
+        let approx_w = gw.ceil() as i32 + 4;
+        let (rx0, ry0, rx1, ry1) = self.clip_bounds(base_x - 3, base_y - 3, base_x + approx_w, base_y + approx_h);
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+
+        let key = GlyphCacheKey {
+            ch,
+            size_bits: size.to_bits(),
+            weight: match weight {
+                FontWeight::Regular => 0,
+                FontWeight::Medium => 1,
+                FontWeight::Semibold => 2,
+            },
+            mono,
+            sub_x: sub_x as u8,
+            sub_y: sub_y as u8,
+        };
+        let glyph = cached_glyph(key, size, weight, gw);
+        if glyph.spans.is_empty() {
+            return;
+        }
+        let gx0 = base_x + i32::from(glyph.min_rx);
+        let gy0 = base_y + i32::from(glyph.min_ry);
+        let gx1 = base_x + i32::from(glyph.max_rx) + 1;
+        let gy1 = base_y + i32::from(glyph.max_ry) + 1;
+        let (cx0, cy0, cx1, cy1) = self.clip_bounds(gx0, gy0, gx1, gy1);
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        if gx0 >= cx0 && gx1 <= cx1 && gy0 >= cy0 && gy1 <= cy1 {
+            for &(drx, dry, cov_u8) in &*glyph.spans {
+                self.blend_px_unclipped(
+                    base_x + i32::from(drx),
+                    base_y + i32::from(dry),
+                    color,
+                    f32::from(cov_u8) * (1.0 / 255.0),
+                );
+            }
+        } else {
+            for &(drx, dry, cov_u8) in &*glyph.spans {
+                let px = base_x + i32::from(drx);
+                let py = base_y + i32::from(dry);
+                if px >= cx0 && px < cx1 && py >= cy0 && py < cy1 {
+                    self.blend_px_unclipped(px, py, color, f32::from(cov_u8) * (1.0 / 255.0));
                 }
             }
         }
@@ -6519,40 +6721,233 @@ fn glyph_primitives(ch: char) -> &'static [GPrim] {
     }
 }
 
+#[inline]
+fn fast_hypot(dx: f32, dy: f32) -> f32 {
+    (dx * dx + dy * dy).sqrt()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphCacheKey {
+    ch: char,
+    size_bits: u32,
+    weight: u8,
+    mono: bool,
+    sub_x: u8,
+    sub_y: u8,
+}
+
+struct CachedGlyph {
+    spans: Box<[(i16, i16, u8)]>,
+    min_rx: i16,
+    min_ry: i16,
+    max_rx: i16,
+    max_ry: i16,
+}
+
+#[derive(Clone, Copy)]
+enum FlatPrim {
+    Seg {
+        ax: f32,
+        ay: f32,
+        abx: f32,
+        aby: f32,
+        inv_len2: f32,
+    },
+    Dot {
+        cx: f32,
+        cy: f32,
+        rad: f32,
+    },
+}
+
+#[inline]
+fn flat_seg(ax: f32, ay: f32, bx: f32, by: f32) -> FlatPrim {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len2 = abx * abx + aby * aby;
+    let inv_len2 = if len2 <= 1e-6 { 0.0 } else { 1.0 / len2 };
+    FlatPrim::Seg {
+        ax,
+        ay,
+        abx,
+        aby,
+        inv_len2,
+    }
+}
+
+fn rasterize_glyph(key: GlyphCacheKey, size: f32, weight: FontWeight, gw: f32) -> CachedGlyph {
+    let prims = glyph_primitives(key.ch);
+    if prims.is_empty() {
+        return CachedGlyph {
+            spans: Box::new([]),
+            min_rx: 0,
+            min_ry: 0,
+            max_rx: -1,
+            max_ry: -1,
+        };
+    }
+    let stroke = match weight {
+        FontWeight::Regular => (size * 0.056).max(0.56),
+        FontWeight::Medium => (size * 0.066).max(0.66),
+        FontWeight::Semibold => (size * 0.078).max(0.78),
+    };
+    let scale = size / 10.0;
+    let fx0 = f32::from(key.sub_x) * 0.125;
+    let fy0 = f32::from(key.sub_y) * 0.125;
+
+    // Pre-flatten all segments & arc chords once before the pixel loop.
+    let mut flat = Vec::with_capacity(24);
+    for prim in prims {
+        match *prim {
+            GPrim::Seg(ax, ay, bx, by) => {
+                flat.push(flat_seg(
+                    fx0 + ax * scale,
+                    fy0 + ay * scale,
+                    fx0 + bx * scale,
+                    fy0 + by * scale,
+                ));
+            }
+            GPrim::Dot(cx, cy, rm) => {
+                flat.push(FlatPrim::Dot {
+                    cx: fx0 + cx * scale,
+                    cy: fy0 + cy * scale,
+                    rad: stroke * rm,
+                });
+            }
+            GPrim::Arc(cx, cy, rx, ry, a0_deg, a1_deg) => {
+                const STEPS: usize = 10;
+                let acx = fx0 + cx * scale;
+                let acy = fy0 + cy * scale;
+                let arx = rx * scale;
+                let ary = ry * scale;
+                let a0 = a0_deg.to_radians();
+                let a1 = a1_deg.to_radians();
+                let mut prev_x = acx + arx * a0.cos();
+                let mut prev_y = acy + ary * a0.sin();
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let ang = a0 + (a1 - a0) * t;
+                    let nx = acx + arx * ang.cos();
+                    let ny = acy + ary * ang.sin();
+                    flat.push(flat_seg(prev_x, prev_y, nx, ny));
+                    prev_x = nx;
+                    prev_y = ny;
+                }
+            }
+        }
+    }
+
+    let min_x = (fx0 - stroke - 1.5).floor() as i32;
+    let min_y = (fy0 - stroke - 1.5).floor() as i32;
+    let max_x = (fx0 + gw + stroke + 2.0).ceil() as i32;
+    let max_y = (fy0 + size * 1.15 + stroke + 1.5).ceil() as i32;
+
+    let mut spans = Vec::with_capacity(64);
+    let mut min_rx = i16::MAX;
+    let mut min_ry = i16::MAX;
+    let mut max_rx = i16::MIN;
+    let mut max_ry = i16::MIN;
+
+    for ry in min_y..max_y {
+        let fy = ry as f32 + 0.5;
+        for rx in min_x..max_x {
+            let fx = rx as f32 + 0.5;
+            let mut best = f32::INFINITY;
+            for prim in &flat {
+                let d = match *prim {
+                    FlatPrim::Seg {
+                        ax,
+                        ay,
+                        abx,
+                        aby,
+                        inv_len2,
+                    } => {
+                        let dist = if inv_len2 == 0.0 {
+                            fast_hypot(fx - ax, fy - ay)
+                        } else {
+                            let t = (((fx - ax) * abx + (fy - ay) * aby) * inv_len2).clamp(0.0, 1.0);
+                            fast_hypot(fx - (ax + abx * t), fy - (ay + aby * t))
+                        };
+                        dist - stroke
+                    }
+                    FlatPrim::Dot { cx, cy, rad } => fast_hypot(fx - cx, fy - cy) - rad,
+                };
+                if d < best {
+                    best = d;
+                }
+            }
+            if best < 0.55 {
+                let cov_u8 = ((0.55 - best).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                if cov_u8 > 0 {
+                    let sx = rx as i16;
+                    let sy = ry as i16;
+                    spans.push((sx, sy, cov_u8));
+                    if sx < min_rx {
+                        min_rx = sx;
+                    }
+                    if sx > max_rx {
+                        max_rx = sx;
+                    }
+                    if sy < min_ry {
+                        min_ry = sy;
+                    }
+                    if sy > max_ry {
+                        max_ry = sy;
+                    }
+                }
+            }
+        }
+    }
+
+    if spans.is_empty() {
+        CachedGlyph {
+            spans: Box::new([]),
+            min_rx: 0,
+            min_ry: 0,
+            max_rx: -1,
+            max_ry: -1,
+        }
+    } else {
+        CachedGlyph {
+            spans: spans.into_boxed_slice(),
+            min_rx,
+            min_ry,
+            max_rx,
+            max_ry,
+        }
+    }
+}
+
+fn cached_glyph(key: GlyphCacheKey, size: f32, weight: FontWeight, gw: f32) -> std::rc::Rc<CachedGlyph> {
+    thread_local! {
+        static GLYPH_CACHE: std::cell::RefCell<std::collections::HashMap<GlyphCacheKey, std::rc::Rc<CachedGlyph>>> =
+            std::cell::RefCell::new(std::collections::HashMap::with_capacity(512));
+    }
+    GLYPH_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return std::rc::Rc::clone(hit);
+        }
+        if map.len() > 4096 {
+            map.clear();
+        }
+        let built = std::rc::Rc::new(rasterize_glyph(key, size, weight, gw));
+        map.insert(key, std::rc::Rc::clone(&built));
+        built
+    })
+}
+
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let abx = bx - ax;
     let aby = by - ay;
     let len2 = abx * abx + aby * aby;
     if len2 <= 1e-6 {
-        return (px - ax).hypot(py - ay);
+        return fast_hypot(px - ax, py - ay);
     }
     let t = (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0);
     let qx = ax + abx * t;
     let qy = ay + aby * t;
-    (px - qx).hypot(py - qy)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dist_to_arc(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32, a0_deg: f32, a1_deg: f32) -> f32 {
-    const STEPS: usize = 10;
-    let a0 = a0_deg.to_radians();
-    let a1 = a1_deg.to_radians();
-    let mut best = f32::INFINITY;
-    let mut prev_x = cx + rx * a0.cos();
-    let mut prev_y = cy + ry * a0.sin();
-    for i in 1..=STEPS {
-        let t = i as f32 / STEPS as f32;
-        let ang = a0 + (a1 - a0) * t;
-        let nx = cx + rx * ang.cos();
-        let ny = cy + ry * ang.sin();
-        let d = dist_to_segment(px, py, prev_x, prev_y, nx, ny);
-        if d < best {
-            best = d;
-        }
-        prev_x = nx;
-        prev_y = ny;
-    }
-    best
+    fast_hypot(px - qx, py - qy)
 }
 
 fn sd_triangle(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {

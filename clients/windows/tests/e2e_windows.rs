@@ -1595,11 +1595,13 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     });
     std::thread::sleep(Duration::from_millis(200));
 
-    // Compute exact Models pane button hit rect from settings layout
+    // Compute exact Models pane button hit rect from settings layout (DPI-scaled)
+    let (set_cw, _) = gui::client_size(settings_win.hwnd);
+    let set_scale = (set_cw as f32 / 700.0).clamp(1.0, 4.0);
     let (_, set_layout) = settings::render_settings_rgba(&SettingsState::default(), settings::ThemeMode::Light);
     if let Some(models_rect) = set_layout.rect_of("pane:models") {
-        let mx = (models_rect.x + models_rect.w * 0.5).round() as i32;
-        let my = (models_rect.y + models_rect.h * 0.5).round() as i32;
+        let mx = ((models_rect.x + models_rect.w * 0.5) * set_scale).round() as i32;
+        let my = ((models_rect.y + models_rect.h * 0.5) * set_scale).round() as i32;
         gui::click_client(settings_win.hwnd, mx, my);
         std::thread::sleep(Duration::from_millis(200));
     }

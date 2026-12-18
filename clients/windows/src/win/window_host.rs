@@ -1159,14 +1159,14 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let client_w = (rc.right - rc.left).max(0);
                 let client_h = (rc.bottom - rc.top).max(0);
                 let canvas = state.handler.render(state.theme, state.dpi_scale);
-                if let Ok(mut slot) = state.telemetry.last_canvas.lock() {
-                    *slot = Some(canvas.clone());
-                }
                 if !state
                     .d2d
                     .present(hwnd, &canvas, client_w as u32, client_h as u32, state.dpi_scale)
                 {
                     blit_canvas_gdi(hdc, &canvas, client_w, client_h);
+                }
+                if let Ok(mut slot) = state.telemetry.last_canvas.lock() {
+                    *slot = Some(canvas);
                 }
                 let _ = EndPaint(hwnd, &ps);
             }
