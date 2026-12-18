@@ -443,6 +443,10 @@ pub struct PopoverState {
     pub maximum_height: Option<f32>,
     /// Vertical scroll offset inside the `activity` region (DIPs).
     pub scroll_offset: f32,
+    /// Currently hovered interactive action (for hover-diff repaint suppression).
+    pub hovered_action: Option<PopoverAction>,
+    /// Last pointer position in logical DIPs (used when rendering hover state).
+    pub hover_pos: Option<Point>,
 }
 
 impl Default for PopoverState {
@@ -475,6 +479,8 @@ impl Default for PopoverState {
             recent: Vec::new(),
             maximum_height: None,
             scroll_offset: 0.0,
+            hovered_action: None,
+            hover_pos: None,
         }
     }
 }
@@ -528,6 +534,30 @@ impl PopoverState {
         self.scroll_offset = (self.scroll_offset + delta_y).clamp(0.0, max_scroll);
     }
 
+    /// Updates hovered control state from mouse position `pos` against `layout`.
+    /// Returns `true` ONLY when the hovered [`PopoverAction`] changes, eliminating
+    /// redundant mouse-move repaints while moving inside the same control or blank space.
+    pub fn update_hover(&mut self, pos: impl Into<Option<Point>>, layout: &PopoverLayout) -> bool {
+        let pos = pos.into();
+        let next = pos.and_then(|pt| layout.hit_test(pt));
+        self.hover_pos = pos;
+        if next != self.hovered_action {
+            self.hovered_action = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the answer text ready to insert into the focused app (`None` when no answer
+    /// is shown or when the card is showing a problem report).
+    pub fn answer_to_insert(&self) -> Option<&str> {
+        if self.answer_is_problem {
+            return None;
+        }
+        self.answer.as_deref().filter(|s| !s.trim().is_empty())
+    }
+
     /// Apply local UI state mutations for `action`; callers can also inspect
     /// the action to dispatch side effects (network, settings window, quit, etc.).
     pub fn apply_local(&mut self, action: &PopoverAction) {
@@ -557,6 +587,16 @@ impl PopoverState {
                 self.answer = None;
                 self.answer_note = None;
                 self.answer_is_problem = false;
+            }
+            PopoverAction::CopyAnswer | PopoverAction::CopyReport => {
+                if self.answer.is_some() {
+                    self.answer_note = Some("Copied".to_string());
+                }
+            }
+            PopoverAction::InsertAnswer => {
+                if self.answer_to_insert().is_some() {
+                    self.answer_note = Some("Inserted".to_string());
+                }
             }
             PopoverAction::SubmitAsk(_) => {
                 self.ask_input.clear();
@@ -624,6 +664,7 @@ impl PopoverView {
     /// Render `PopoverView` at `scale` into an anti-aliased RGBA8 [`Canvas`],
     /// returning both the bitmap and its exact interactive [`PopoverLayout`].
     pub fn render(state: &PopoverState, theme: ThemeMode, scale: f32, hover: Option<Point>) -> (Canvas, PopoverLayout) {
+        let hover = hover.or_else(|| state.hovered_action.as_ref().and(state.hover_pos));
         let p = Palette::for_mode(theme);
         let top_h = Self::measure_top_height(state);
         let act_h = Self::measure_activity_height(state);
@@ -1398,6 +1439,8 @@ pub fn sample_popover_state() -> PopoverState {
         ],
         maximum_height: None,
         scroll_offset: 0.0,
+        hovered_action: None,
+        hover_pos: None,
     }
 }
 
@@ -1436,6 +1479,8 @@ pub fn sample_popover_demo_state() -> PopoverState {
         recent: Vec::new(),
         maximum_height: None,
         scroll_offset: 0.0,
+        hovered_action: None,
+        hover_pos: None,
     }
 }
 

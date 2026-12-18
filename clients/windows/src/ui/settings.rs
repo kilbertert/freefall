@@ -1056,6 +1056,56 @@ impl KeychainDraft {
         self.verdict = None;
     }
 
+    pub fn push_char(&mut self, ch: char) {
+        self.value.push(ch);
+        self.save_failed = false;
+        self.verdict = None;
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        self.value.push_str(text);
+        self.save_failed = false;
+        self.verdict = None;
+    }
+
+    pub fn pop_char(&mut self) -> bool {
+        let popped = self.value.pop().is_some();
+        if popped {
+            self.save_failed = false;
+            self.verdict = None;
+        }
+        popped
+    }
+
+    pub fn clear_value(&mut self) -> bool {
+        let had = !self.value.is_empty();
+        self.value.clear();
+        if had {
+            self.save_failed = false;
+            self.verdict = None;
+        }
+        had
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.value.is_empty()
+    }
+
+    /// Takes the trimmed secret for saving into Windows Credential Manager and
+    /// immediately scrubs the in-memory draft buffer.
+    pub fn take_trimmed_for_save(&mut self) -> Option<String> {
+        let trimmed = self.value.trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.value.clear();
+        self.replacing = false;
+        self.save_failed = false;
+        self.checking = true;
+        self.verdict = None;
+        Some(trimmed)
+    }
+
     pub fn can_save(&self) -> bool {
         !self.value.trim().is_empty()
     }
@@ -1565,11 +1615,36 @@ pub enum UpdateBannerStatus {
 // Complete Settings Window State, Actions & Effects
 // ---------------------------------------------------------------------------
 
+/// Editable text fields across Settings panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsTextField {
+    BrainUrl,
+    SttLanguage,
+    Model,
+    DeciderModel,
+    ApiKey,
+    LocalBaseUrl,
+    CustomBaseUrl,
+    NoteApp,
+    NoteBody,
+}
+
+/// Interactive draggable sliders in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsSlider {
+    Speed,
+    VoiceRate,
+}
+
 /// Full state of the 700x520 7-Pane Settings Window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsState {
     pub pane: SettingsPane,
     pub scroll_offset: f32,
+    pub focused_field: Option<SettingsTextField>,
+    pub field_selected_all: bool,
+    pub hover_id: Option<String>,
+    pub dragging_slider: Option<SettingsSlider>,
 
     // General
     pub mode: InputMode,
@@ -1657,6 +1732,10 @@ impl Default for SettingsState {
         Self {
             pane: SettingsPane::General,
             scroll_offset: 0.0,
+            focused_field: None,
+            field_selected_all: false,
+            hover_id: None,
+            dragging_slider: None,
 
             mode: InputMode::Background,
             speed: 0.5,
@@ -1800,6 +1879,7 @@ pub enum SettingsAction {
         verdict: Option<KeyCheckVerdict>,
         persisted: bool,
     },
+    SubmitKeyDraft,
     RemoveSavedKey(String),
     // Safety
     SetConfirmRisky(bool),
@@ -1894,6 +1974,7 @@ impl fmt::Debug for SettingsAction {
                 .field("verdict", verdict)
                 .field("persisted", persisted)
                 .finish(),
+            Self::SubmitKeyDraft => f.write_str("SubmitKeyDraft"),
             Self::RemoveSavedKey(v) => f.debug_tuple("RemoveSavedKey").field(v).finish(),
             Self::SetConfirmRisky(v) => f.debug_tuple("SetConfirmRisky").field(v).finish(),
             Self::SetCountdown(v) => f.debug_tuple("SetCountdown").field(v).finish(),
@@ -1935,13 +2016,18 @@ impl fmt::Debug for SettingsAction {
 }
 
 /// Side effects emitted to the desktop shell / backend when a Settings action runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Uses a custom [`fmt::Debug`] implementation that redacts `secret` in
+/// [`Self::SaveCredential`] so API keys can never leak into logs or panic output.
+#[derive(Clone, PartialEq, Eq)]
 pub enum SettingsEffect {
     BrainSettingsChanged,
     ReconnectBrain,
     RestartBrain,
     OpenBrainLog(String),
-    UpdateWindowsRunRegistry { enabled: bool },
+    UpdateWindowsRunRegistry {
+        enabled: bool,
+    },
     RunOnboardingAgain,
     StartMicTest,
     StopMicTest,
@@ -1953,7 +2039,20 @@ pub enum SettingsEffect {
     CheckChatGptPlan,
     StartChatGptSignIn,
     CancelChatGptSignIn,
-    RemoveCredential { service: String, account: String },
+    SaveCredential {
+        provider: String,
+        account: String,
+        secret: String,
+    },
+    KeyCheck {
+        provider: String,
+        account: String,
+        base_url: Option<String>,
+    },
+    RemoveCredential {
+        service: String,
+        account: String,
+    },
     ShortcutsChanged,
     ClearMemory,
     AppNotesChanged,
@@ -1962,6 +2061,65 @@ pub enum SettingsEffect {
     OpenUrl(String),
     CheckForUpdates,
     InstallUpdate,
+}
+
+impl fmt::Debug for SettingsEffect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BrainSettingsChanged => f.write_str("BrainSettingsChanged"),
+            Self::ReconnectBrain => f.write_str("ReconnectBrain"),
+            Self::RestartBrain => f.write_str("RestartBrain"),
+            Self::OpenBrainLog(v) => f.debug_tuple("OpenBrainLog").field(v).finish(),
+            Self::UpdateWindowsRunRegistry { enabled } => f
+                .debug_struct("UpdateWindowsRunRegistry")
+                .field("enabled", enabled)
+                .finish(),
+            Self::RunOnboardingAgain => f.write_str("RunOnboardingAgain"),
+            Self::StartMicTest => f.write_str("StartMicTest"),
+            Self::StopMicTest => f.write_str("StopMicTest"),
+            Self::StartSpeechDownload(v) => f.debug_tuple("StartSpeechDownload").field(v).finish(),
+            Self::CancelSpeechDownload => f.write_str("CancelSpeechDownload"),
+            Self::RemoveSpeechModel(v) => f.debug_tuple("RemoveSpeechModel").field(v).finish(),
+            Self::PlayTestReply => f.write_str("PlayTestReply"),
+            Self::RefreshOllama => f.write_str("RefreshOllama"),
+            Self::CheckChatGptPlan => f.write_str("CheckChatGptPlan"),
+            Self::StartChatGptSignIn => f.write_str("StartChatGptSignIn"),
+            Self::CancelChatGptSignIn => f.write_str("CancelChatGptSignIn"),
+            Self::SaveCredential {
+                provider,
+                account,
+                secret: _,
+            } => f
+                .debug_struct("SaveCredential")
+                .field("provider", provider)
+                .field("account", account)
+                .field("secret", &"<redacted>")
+                .finish(),
+            Self::KeyCheck {
+                provider,
+                account,
+                base_url,
+            } => f
+                .debug_struct("KeyCheck")
+                .field("provider", provider)
+                .field("account", account)
+                .field("base_url", base_url)
+                .finish(),
+            Self::RemoveCredential { service, account } => f
+                .debug_struct("RemoveCredential")
+                .field("service", service)
+                .field("account", account)
+                .finish(),
+            Self::ShortcutsChanged => f.write_str("ShortcutsChanged"),
+            Self::ClearMemory => f.write_str("ClearMemory"),
+            Self::AppNotesChanged => f.write_str("AppNotesChanged"),
+            Self::OpenSystemSettings(v) => f.debug_tuple("OpenSystemSettings").field(v).finish(),
+            Self::CopyDiagnosticReport => f.write_str("CopyDiagnosticReport"),
+            Self::OpenUrl(v) => f.debug_tuple("OpenUrl").field(v).finish(),
+            Self::CheckForUpdates => f.write_str("CheckForUpdates"),
+            Self::InstallUpdate => f.write_str("InstallUpdate"),
+        }
+    }
 }
 
 impl SettingsState {
@@ -2100,6 +2258,10 @@ impl SettingsState {
                 if self.pane != p {
                     self.pane = p;
                     self.scroll_offset = 0.0;
+                    self.focused_field = None;
+                    self.field_selected_all = false;
+                    self.dragging_slider = None;
+                    self.hover_id = None;
                     self.recorder.stop();
                 }
             }
@@ -2343,6 +2505,9 @@ impl SettingsState {
                     effects.push(SettingsEffect::BrainSettingsChanged);
                 }
             }
+            SettingsAction::SubmitKeyDraft => {
+                effects.extend(self.submit_key_draft());
+            }
             SettingsAction::RemoveSavedKey(acct) => {
                 if self.saved_key_accounts.remove(&acct) {
                     if self.key_account == acct {
@@ -2504,6 +2669,592 @@ impl SettingsState {
         }
         effects
     }
+
+    /// Commits the current `KeychainDraft`, emitting `SaveCredential` (redacted in `Debug`),
+    /// `KeyCheck`, and `RestartBrain`.
+    pub fn submit_key_draft(&mut self) -> Vec<SettingsEffect> {
+        let Some(secret) = self.key_draft.take_trimmed_for_save() else {
+            return Vec::new();
+        };
+        let account = self.key_account.clone();
+        let matched_provider = PROVIDERS
+            .iter()
+            .find(|p| p.key_account == Some(account.as_str()))
+            .map(|p| p.name.to_string())
+            .unwrap_or_else(|| self.provider.clone());
+        self.saved_key_accounts.insert(account.clone());
+        if self.provider == "Demo"
+            && let Some(p) = PROVIDERS.iter().find(|p| p.key_account == Some(account.as_str()))
+        {
+            self.provider = p.name.into();
+            self.model = p.default_model.into();
+        }
+        if self.focused_field == Some(SettingsTextField::ApiKey) {
+            self.focused_field = None;
+            self.field_selected_all = false;
+        }
+        let base_url = (!self.custom_base_url.trim().is_empty()).then(|| self.custom_base_url.trim().to_string());
+        vec![
+            SettingsEffect::SaveCredential {
+                provider: matched_provider.clone(),
+                account: account.clone(),
+                secret,
+            },
+            SettingsEffect::KeyCheck {
+                provider: matched_provider,
+                account,
+                base_url,
+            },
+            SettingsEffect::RestartBrain,
+        ]
+    }
+
+    /// Editable text fields currently visible in the active Settings pane.
+    pub fn visible_text_fields(&self) -> Vec<SettingsTextField> {
+        match self.pane {
+            SettingsPane::General => vec![SettingsTextField::BrainUrl],
+            SettingsPane::Voice => vec![SettingsTextField::SttLanguage],
+            SettingsPane::Models => {
+                let mut out = vec![SettingsTextField::Model, SettingsTextField::DeciderModel];
+                if !self.has_saved_key(&self.key_account) || self.key_draft.replacing {
+                    out.push(SettingsTextField::ApiKey);
+                }
+                out.push(SettingsTextField::LocalBaseUrl);
+                out.push(SettingsTextField::CustomBaseUrl);
+                out
+            }
+            SettingsPane::Privacy => vec![SettingsTextField::NoteApp, SettingsTextField::NoteBody],
+            SettingsPane::Safety | SettingsPane::Shortcuts | SettingsPane::About => Vec::new(),
+        }
+    }
+
+    /// Focuses or blurs a Settings text field. Returns `true` if focus or selection changed.
+    pub fn focus_field(&mut self, field: Option<SettingsTextField>) -> bool {
+        let resolved = field.filter(|f| self.visible_text_fields().contains(f));
+        if self.focused_field != resolved || self.field_selected_all {
+            self.focused_field = resolved;
+            self.field_selected_all = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn focused_field_is_empty(&self, field: SettingsTextField) -> bool {
+        match field {
+            SettingsTextField::BrainUrl => self.brain_url.is_empty(),
+            SettingsTextField::SttLanguage => self.stt_language.is_empty(),
+            SettingsTextField::Model => self.model.is_empty(),
+            SettingsTextField::DeciderModel => self.decider_model.is_empty(),
+            SettingsTextField::ApiKey => self.key_draft.is_empty(),
+            SettingsTextField::LocalBaseUrl => self.local_base_url.is_empty(),
+            SettingsTextField::CustomBaseUrl => self.custom_base_url.is_empty(),
+            SettingsTextField::NoteApp => self.app_notes.draft_app.is_empty(),
+            SettingsTextField::NoteBody => self.app_notes.draft_note.is_empty(),
+        }
+    }
+
+    fn ensure_focused_visible(&mut self) -> Option<SettingsTextField> {
+        let field = self.focused_field?;
+        if !self.visible_text_fields().contains(&field) {
+            self.focused_field = None;
+            self.field_selected_all = false;
+            return None;
+        }
+        Some(field)
+    }
+
+    /// Inserts a printable character into the focused Settings text field.
+    pub fn on_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        let Some(field) = self.ensure_focused_visible() else {
+            return false;
+        };
+        let replace = self.field_selected_all;
+        self.field_selected_all = false;
+        match field {
+            SettingsTextField::BrainUrl => {
+                if replace {
+                    self.brain_url.clear();
+                }
+                self.brain_url.push(ch);
+            }
+            SettingsTextField::SttLanguage => {
+                if replace {
+                    self.stt_language.clear();
+                }
+                self.stt_language.push(ch);
+            }
+            SettingsTextField::Model => {
+                if replace {
+                    self.model.clear();
+                }
+                self.model.push(ch);
+            }
+            SettingsTextField::DeciderModel => {
+                if replace {
+                    self.decider_model.clear();
+                }
+                self.decider_model.push(ch);
+            }
+            SettingsTextField::ApiKey => {
+                if replace {
+                    self.key_draft.clear_value();
+                }
+                self.key_draft.push_char(ch);
+            }
+            SettingsTextField::LocalBaseUrl => {
+                if replace {
+                    self.local_base_url.clear();
+                }
+                self.local_base_url.push(ch);
+            }
+            SettingsTextField::CustomBaseUrl => {
+                if replace {
+                    self.custom_base_url.clear();
+                }
+                self.custom_base_url.push(ch);
+            }
+            SettingsTextField::NoteApp => {
+                if replace {
+                    self.app_notes.draft_app.clear();
+                }
+                self.app_notes.draft_app.push(ch);
+            }
+            SettingsTextField::NoteBody => {
+                let mut next = if replace {
+                    String::new()
+                } else {
+                    self.app_notes.draft_note.clone()
+                };
+                next.push(ch);
+                self.app_notes.set_draft_note(&next);
+            }
+        }
+        true
+    }
+
+    /// Deletes the selected text or last character in the focused Settings text field.
+    pub fn on_backspace(&mut self) -> bool {
+        let Some(field) = self.ensure_focused_visible() else {
+            return false;
+        };
+        let replace = self.field_selected_all;
+        self.field_selected_all = false;
+        match field {
+            SettingsTextField::BrainUrl => clear_or_pop(&mut self.brain_url, replace),
+            SettingsTextField::SttLanguage => clear_or_pop(&mut self.stt_language, replace),
+            SettingsTextField::Model => clear_or_pop(&mut self.model, replace),
+            SettingsTextField::DeciderModel => clear_or_pop(&mut self.decider_model, replace),
+            SettingsTextField::ApiKey => {
+                if replace {
+                    self.key_draft.clear_value()
+                } else {
+                    self.key_draft.pop_char()
+                }
+            }
+            SettingsTextField::LocalBaseUrl => clear_or_pop(&mut self.local_base_url, replace),
+            SettingsTextField::CustomBaseUrl => clear_or_pop(&mut self.custom_base_url, replace),
+            SettingsTextField::NoteApp => clear_or_pop(&mut self.app_notes.draft_app, replace),
+            SettingsTextField::NoteBody => clear_or_pop(&mut self.app_notes.draft_note, replace),
+        }
+    }
+
+    /// Clears the focused field when all text is selected (`Del` after `Ctrl+A`).
+    pub fn on_delete(&mut self) -> bool {
+        if !self.field_selected_all {
+            return false;
+        }
+        self.on_backspace()
+    }
+
+    /// Pastes clipboard text (`Ctrl+V`) into the focused Settings text field.
+    pub fn on_paste(&mut self, text: &str) -> bool {
+        let sanitized: String = text.chars().filter(|c| !c.is_control()).collect();
+        if sanitized.is_empty() {
+            return false;
+        }
+        let Some(field) = self.ensure_focused_visible() else {
+            return false;
+        };
+        let replace = self.field_selected_all;
+        self.field_selected_all = false;
+        match field {
+            SettingsTextField::BrainUrl => {
+                if replace {
+                    self.brain_url.clear();
+                }
+                self.brain_url.push_str(sanitized.trim());
+            }
+            SettingsTextField::SttLanguage => {
+                if replace {
+                    self.stt_language.clear();
+                }
+                self.stt_language.push_str(sanitized.trim());
+            }
+            SettingsTextField::Model => {
+                if replace {
+                    self.model.clear();
+                }
+                self.model.push_str(sanitized.trim());
+            }
+            SettingsTextField::DeciderModel => {
+                if replace {
+                    self.decider_model.clear();
+                }
+                self.decider_model.push_str(sanitized.trim());
+            }
+            SettingsTextField::ApiKey => {
+                if replace {
+                    self.key_draft.clear_value();
+                }
+                self.key_draft.push_str(sanitized.trim());
+            }
+            SettingsTextField::LocalBaseUrl => {
+                if replace {
+                    self.local_base_url.clear();
+                }
+                self.local_base_url.push_str(sanitized.trim());
+            }
+            SettingsTextField::CustomBaseUrl => {
+                if replace {
+                    self.custom_base_url.clear();
+                }
+                self.custom_base_url.push_str(sanitized.trim());
+            }
+            SettingsTextField::NoteApp => {
+                if replace {
+                    self.app_notes.draft_app.clear();
+                }
+                self.app_notes.draft_app.push_str(&sanitized);
+            }
+            SettingsTextField::NoteBody => {
+                let mut next = if replace {
+                    String::new()
+                } else {
+                    self.app_notes.draft_note.clone()
+                };
+                next.push_str(&sanitized);
+                self.app_notes.set_draft_note(&next);
+            }
+        }
+        true
+    }
+
+    /// Selects all text in the focused field (`Ctrl+A`).
+    pub fn on_select_all(&mut self) -> bool {
+        let Some(field) = self.ensure_focused_visible() else {
+            return false;
+        };
+        if self.focused_field_is_empty(field) {
+            return false;
+        }
+        self.field_selected_all = true;
+        true
+    }
+
+    /// Commits the focused Settings field on `Return`, emitting any resulting side effects.
+    pub fn on_return(&mut self) -> Vec<SettingsEffect> {
+        let Some(field) = self.ensure_focused_visible() else {
+            return Vec::new();
+        };
+        self.field_selected_all = false;
+        match field {
+            SettingsTextField::ApiKey => self.submit_key_draft(),
+            SettingsTextField::NoteApp => {
+                self.focused_field = Some(SettingsTextField::NoteBody);
+                Vec::new()
+            }
+            SettingsTextField::NoteBody => {
+                let eff = self.apply(SettingsAction::SubmitAppNote);
+                if !eff.is_empty() {
+                    self.focused_field = None;
+                }
+                eff
+            }
+            SettingsTextField::BrainUrl => {
+                self.brain_url = self.brain_url.trim().to_string();
+                self.focused_field = None;
+                vec![SettingsEffect::BrainSettingsChanged]
+            }
+            SettingsTextField::SttLanguage => {
+                self.stt_language = self.stt_language.trim().to_string();
+                self.focused_field = None;
+                vec![SettingsEffect::BrainSettingsChanged]
+            }
+            SettingsTextField::Model => {
+                self.model = self.model.trim().to_string();
+                self.focused_field = None;
+                vec![SettingsEffect::BrainSettingsChanged]
+            }
+            SettingsTextField::DeciderModel => {
+                self.decider_model = self.decider_model.trim().to_string();
+                self.focused_field = None;
+                vec![SettingsEffect::BrainSettingsChanged]
+            }
+            SettingsTextField::LocalBaseUrl => {
+                self.local_base_url = self.local_base_url.trim().to_string();
+                self.focused_field = None;
+                vec![SettingsEffect::BrainSettingsChanged]
+            }
+            SettingsTextField::CustomBaseUrl => {
+                self.custom_base_url = self.custom_base_url.trim().to_string();
+                self.focused_field = None;
+                vec![SettingsEffect::BrainSettingsChanged]
+            }
+        }
+    }
+
+    /// Cycles focus across visible text fields in the current pane (`Tab` / `Shift+Tab`).
+    pub fn on_tab(&mut self, reverse: bool) -> bool {
+        let fields = self.visible_text_fields();
+        if fields.is_empty() {
+            return self.focus_field(None);
+        }
+        let next = match self.focused_field.and_then(|f| fields.iter().position(|c| *c == f)) {
+            None => {
+                if reverse {
+                    fields.last().copied()
+                } else {
+                    fields.first().copied()
+                }
+            }
+            Some(idx) => {
+                if reverse {
+                    if idx == 0 { None } else { Some(fields[idx - 1]) }
+                } else if idx + 1 >= fields.len() {
+                    None
+                } else {
+                    Some(fields[idx + 1])
+                }
+            }
+        };
+        self.focus_field(next)
+    }
+
+    /// Handles a live Win32 key-down event while a `ShortcutRecorder` slot is recording.
+    ///
+    /// - Bare modifier keys (`Shift`, `Ctrl`, `Alt`, `Win`) are ignored while building a chord.
+    /// - Plain `Esc` cancels recording without modifying any saved shortcut.
+    /// - Invalid/reserved chords reject with a plain-words error in `self.recorder.problem(slot)`.
+    /// - Valid chords update the recorded slot and emit [`SettingsEffect::ShortcutsChanged`].
+    pub fn on_record_key(
+        &mut self,
+        vk_code: u16,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        win: bool,
+    ) -> Vec<SettingsEffect> {
+        if self.recorder.recording.is_none() {
+            return Vec::new();
+        }
+        if matches!(vk_code, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5) {
+            return Vec::new();
+        }
+        let mut mods = ModSet::EMPTY;
+        if ctrl {
+            mods = mods.union(ModSet::CTRL);
+        }
+        if alt {
+            mods = mods.union(ModSet::ALT);
+        }
+        if shift {
+            mods = mods.union(ModSet::SHIFT);
+        }
+        if win {
+            mods = mods.union(ModSet::WIN);
+        }
+        self.apply(SettingsAction::RecordShortcutKey(Shortcut::new(vk_code, mods)))
+    }
+
+    /// Updates a draggable slider (`Speed` snapped to `0.0` / `0.5` / `1.0`, or `VoiceRate` in `0.0..=1.0`).
+    pub fn set_slider_at(&mut self, slider: SettingsSlider, x: f32, rect: Rect) -> bool {
+        let ratio = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0) as f64;
+        match slider {
+            SettingsSlider::Speed => {
+                let snapped = (ratio * 2.0).round() / 2.0;
+                if (self.speed - snapped).abs() > f64::EPSILON {
+                    self.speed = snapped;
+                    true
+                } else {
+                    false
+                }
+            }
+            SettingsSlider::VoiceRate => {
+                let rounded = (ratio * 100.0).round() / 100.0;
+                if (self.voice_rate - rounded).abs() > f64::EPSILON {
+                    self.voice_rate = rounded;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Handles left-click hit testing for text fields, sliders, shortcut recorder buttons,
+    /// API key Save/Replace, and Per-App Notes controls.
+    pub fn on_mouse_down(&mut self, x: f32, y: f32, layout: &SettingsLayout) -> Vec<SettingsEffect> {
+        let Some(hit) = layout.hit_region_at(x, y) else {
+            self.focus_field(None);
+            self.dragging_slider = None;
+            return Vec::new();
+        };
+        let id = hit.id.clone();
+        let rect = hit.rect;
+        match id.as_str() {
+            "general:brain_url" => {
+                self.focus_field(Some(SettingsTextField::BrainUrl));
+                Vec::new()
+            }
+            "general:speed" => {
+                self.focus_field(None);
+                self.dragging_slider = Some(SettingsSlider::Speed);
+                self.set_slider_at(SettingsSlider::Speed, x, rect);
+                Vec::new()
+            }
+            "voice:stt_language" => {
+                self.focus_field(Some(SettingsTextField::SttLanguage));
+                Vec::new()
+            }
+            "voice:voice_rate" => {
+                self.focus_field(None);
+                self.dragging_slider = Some(SettingsSlider::VoiceRate);
+                self.set_slider_at(SettingsSlider::VoiceRate, x, rect);
+                Vec::new()
+            }
+            "models:model" => {
+                self.focus_field(Some(SettingsTextField::Model));
+                Vec::new()
+            }
+            "models:decider_model" => {
+                self.focus_field(Some(SettingsTextField::DeciderModel));
+                Vec::new()
+            }
+            "models:api_key" => {
+                self.focus_field(Some(SettingsTextField::ApiKey));
+                Vec::new()
+            }
+            "models:local_base_url" => {
+                self.focus_field(Some(SettingsTextField::LocalBaseUrl));
+                Vec::new()
+            }
+            "models:custom_base_url" => {
+                self.focus_field(Some(SettingsTextField::CustomBaseUrl));
+                Vec::new()
+            }
+            "models:save_key" => self.submit_key_draft(),
+            "models:replace_key" => {
+                let eff = self.apply(SettingsAction::BeginReplaceKey);
+                self.focus_field(Some(SettingsTextField::ApiKey));
+                eff
+            }
+            "models:remove_key" => {
+                let acct = self.key_account.clone();
+                self.apply(SettingsAction::RemoveSavedKey(acct))
+            }
+            "privacy:note_app" => {
+                self.focus_field(Some(SettingsTextField::NoteApp));
+                Vec::new()
+            }
+            "privacy:note_body" => {
+                self.focus_field(Some(SettingsTextField::NoteBody));
+                Vec::new()
+            }
+            "privacy:add_note" => {
+                let eff = self.apply(SettingsAction::SubmitAppNote);
+                if !eff.is_empty() {
+                    self.focus_field(None);
+                }
+                eff
+            }
+            "privacy:confirm_remove_notes" => self.apply(SettingsAction::ConfirmRemoveAppNotes),
+            "privacy:cancel_remove_notes" => self.apply(SettingsAction::CancelRemoveAppNotes),
+            "shortcuts:reset_defaults" => self.apply(SettingsAction::RestoreDefaultShortcuts),
+            other => {
+                self.focus_field(None);
+                if let Some(slug) = other.strip_prefix("pane:")
+                    && let Some(pane) = SettingsPane::ALL.into_iter().find(|p| p.slug() == slug)
+                {
+                    return self.apply(SettingsAction::SelectPane(pane));
+                }
+                if let Some(slot_name) = other.strip_prefix("shortcuts:record:")
+                    && let Some(slot) = parse_shortcut_slot(slot_name)
+                {
+                    return if self.recorder.is_recording(slot) {
+                        self.apply(SettingsAction::CancelRecordingShortcut)
+                    } else {
+                        self.apply(SettingsAction::StartRecordingShortcut(slot))
+                    };
+                }
+                if let Some(slot_name) = other.strip_prefix("shortcuts:clear:")
+                    && let Some(slot) = parse_shortcut_slot(slot_name)
+                {
+                    return self.apply(SettingsAction::ClearShortcut(slot));
+                }
+                if let Some(app) = other.strip_prefix("privacy:edit_note:") {
+                    let eff = self.apply(SettingsAction::EditAppNote {
+                        app: app.to_string(),
+                        index: 0,
+                    });
+                    self.focus_field(Some(SettingsTextField::NoteBody));
+                    return eff;
+                }
+                if let Some(app) = other.strip_prefix("privacy:remove_notes:") {
+                    return self.apply(SettingsAction::RequestRemoveAppNotes(app.to_string()));
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Ends any active slider drag on left-button release.
+    pub fn on_mouse_up(&mut self) {
+        self.dragging_slider = None;
+    }
+
+    /// Updates hover state (and drags any active slider). Returns `true` ONLY when hovered
+    /// control ID changes or a dragged slider's value changes (suppressing redundant repaints).
+    pub fn on_mouse_move(&mut self, x: f32, y: f32, layout: &SettingsLayout) -> bool {
+        let mut changed = false;
+        if let Some(slider) = self.dragging_slider {
+            let id = match slider {
+                SettingsSlider::Speed => "general:speed",
+                SettingsSlider::VoiceRate => "voice:voice_rate",
+            };
+            if let Some(rect) = layout.rect_of(id) {
+                changed |= self.set_slider_at(slider, x, rect);
+            }
+        }
+        let next = layout.hit_test(x, y).map(str::to_string);
+        if next != self.hover_id {
+            self.hover_id = next;
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn clear_or_pop(buf: &mut String, clear_all: bool) -> bool {
+    if clear_all {
+        let had = !buf.is_empty();
+        buf.clear();
+        had
+    } else {
+        buf.pop().is_some()
+    }
+}
+
+fn parse_shortcut_slot(name: &str) -> Option<ShortcutSlot> {
+    match name {
+        "Talk" => Some(ShortcutSlot::Talk),
+        "Open" => Some(ShortcutSlot::Open),
+        "Stop" => Some(ShortcutSlot::Stop),
+        _ => None,
+    }
 }
 
 fn truncate_scalars(text: &str, max_scalars: usize) -> String {
@@ -2531,6 +3282,14 @@ impl SettingsLayout {
             .rev()
             .find(|r| r.rect.contains(x, y))
             .map(|r| r.id.as_str())
+    }
+
+    pub fn hit_region_at(&self, x: f32, y: f32) -> Option<&HitRegion> {
+        self.hit_regions.iter().rev().find(|r| r.rect.contains(x, y))
+    }
+
+    pub fn rect_of(&self, id: &str) -> Option<Rect> {
+        self.hit_regions.iter().rev().find(|r| r.id == id).map(|r| r.rect)
     }
 }
 
@@ -2734,6 +3493,15 @@ pub fn render_settings_rgba(state: &SettingsState, theme: ThemeMode) -> (RgbaIma
     // Confirmation dialog overlay when removing per-app notes
     if let Some(app) = &state.app_notes.remove_notes_app {
         draw_remove_notes_dialog(&mut canvas, app, &p, w, h, &mut layout);
+    }
+
+    // Subtle hover highlight on hovered control (zero pixel diff when hover_id is None).
+    if let Some(hover_id) = state.hover_id.as_deref()
+        && let Some(r) = layout.rect_of(hover_id)
+    {
+        let rad = (r.h * 0.30).min(7.0);
+        canvas.fill_rounded_rect(r, rad, p.canopy.with_alpha(0.08));
+        canvas.stroke_rounded_rect(r, rad, 1.0, p.canopy.with_alpha(0.45));
     }
 
     // Subtle outer window hairline
@@ -3055,7 +3823,20 @@ fn draw_general_pane(
         p.ink2,
     );
     let url_rect = Rect::new(x + 108.0, ry, 206.0, 22.0);
-    c.draw_text_field(url_rect, &s.brain_url, "", true, p);
+    let url_focused = s.focused_field == Some(SettingsTextField::BrainUrl);
+    c.draw_text_field_interactive(
+        url_rect,
+        &s.brain_url,
+        "",
+        true,
+        url_focused,
+        url_focused && s.field_selected_all,
+        p,
+    );
+    layout.hit_regions.push(HitRegion {
+        id: "general:brain_url".into(),
+        rect: url_rect,
+    });
     let log_btn = Rect::new(x + 322.0, ry, 72.0, 22.0);
     c.draw_button(log_btn, "brain.log", false, false, p);
     layout.hit_regions.push(HitRegion {
@@ -3189,15 +3970,35 @@ fn draw_voice_pane(
             .unwrap_or(s.live_provider.as_str())
     };
     c.draw_picker(Rect::new(x + 122.0, ry, 180.0, 21.0), live_label, p);
-    let lang_name = STT_LANGUAGES
-        .iter()
-        .find(|(code, _)| *code == s.stt_language)
-        .map(|(_, name)| *name)
-        .unwrap_or("Detect automatically");
-    c.draw_picker(Rect::new(x + 310.0, ry, w - 322.0, 21.0), lang_name, p);
+    let lang_rect = Rect::new(x + 310.0, ry, w - 322.0, 21.0);
+    let lang_focused = s.focused_field == Some(SettingsTextField::SttLanguage);
+    if lang_focused {
+        c.draw_text_field_interactive(
+            lang_rect,
+            &s.stt_language,
+            "auto / en / zh",
+            true,
+            true,
+            s.field_selected_all,
+            p,
+        );
+    } else {
+        let lang_name = STT_LANGUAGES
+            .iter()
+            .find(|(code, _)| *code == s.stt_language)
+            .map(|(_, name)| *name)
+            .unwrap_or_else(|| {
+                if s.stt_language.is_empty() {
+                    "Detect automatically"
+                } else {
+                    s.stt_language.as_str()
+                }
+            });
+        c.draw_picker(lang_rect, lang_name, p);
+    }
     layout.hit_regions.push(HitRegion {
         id: "voice:stt_language".into(),
-        rect: Rect::new(x + 310.0, ry, w - 322.0, 21.0),
+        rect: lang_rect,
     });
 
     ry += 26.0;
@@ -3368,7 +4169,12 @@ fn draw_voice_pane(
         false,
         p.ink3,
     );
-    c.draw_slider(Rect::new(x + 280.0, ry + 4.0, 108.0, 14.0), s.voice_rate as f32, p);
+    let rate_slider = Rect::new(x + 280.0, ry + 4.0, 108.0, 14.0);
+    c.draw_slider(rate_slider, s.voice_rate as f32, p);
+    layout.hit_regions.push(HitRegion {
+        id: "voice:voice_rate".into(),
+        rect: rate_slider,
+    });
     let play_btn = Rect::new(x + w - 92.0, ry, 80.0, 21.0);
     c.draw_button(play_btn, "Play test", false, !s.voice_on, p);
     layout.hit_regions.push(HitRegion {
@@ -3403,7 +4209,21 @@ fn draw_models_pane(
         p.ink,
     );
     c.draw_picker(Rect::new(x + 132.0, ry, 126.0, 23.0), &s.provider, p);
-    c.draw_text_field(Rect::new(x + 266.0, ry, w - 278.0, 23.0), &s.model, "model id", true, p);
+    let model_rect = Rect::new(x + 266.0, ry, w - 278.0, 23.0);
+    let model_focused = s.focused_field == Some(SettingsTextField::Model);
+    c.draw_text_field_interactive(
+        model_rect,
+        &s.model,
+        "model id",
+        true,
+        model_focused,
+        model_focused && s.field_selected_all,
+        p,
+    );
+    layout.hit_regions.push(HitRegion {
+        id: "models:model".into(),
+        rect: model_rect,
+    });
 
     ry += 29.0;
     c.draw_text_truncated(
@@ -3434,7 +4254,25 @@ fn draw_models_pane(
     } else {
         s.decider_model.as_str()
     };
-    c.draw_text_field(Rect::new(x + 158.0, ry, w - 170.0, 22.0), decider_label, "", true, p);
+    let decider_rect = Rect::new(x + 158.0, ry, w - 170.0, 22.0);
+    let decider_focused = s.focused_field == Some(SettingsTextField::DeciderModel);
+    c.draw_text_field_interactive(
+        decider_rect,
+        if decider_focused {
+            &s.decider_model
+        } else {
+            decider_label
+        },
+        "Default (OpenAI Decisions / local)",
+        true,
+        decider_focused,
+        decider_focused && s.field_selected_all,
+        p,
+    );
+    layout.hit_regions.push(HitRegion {
+        id: "models:decider_model".into(),
+        rect: decider_rect,
+    });
 
     ry += 30.0;
     draw_row_divider(c, p, x, ry, w);
@@ -3537,13 +4375,21 @@ fn draw_models_pane(
         });
     } else {
         let masked = s.key_draft.masked_display();
-        c.draw_text_field(
-            Rect::new(x + 12.0, ry, w - 92.0, 22.0),
+        let api_key_rect = Rect::new(x + 12.0, ry, w - 92.0, 22.0);
+        let key_focused = s.focused_field == Some(SettingsTextField::ApiKey);
+        c.draw_text_field_interactive(
+            api_key_rect,
             &masked,
             "Paste API key (masked, never logged)",
             true,
+            key_focused,
+            key_focused && s.field_selected_all,
             p,
         );
+        layout.hit_regions.push(HitRegion {
+            id: "models:api_key".into(),
+            rect: api_key_rect,
+        });
         let save = Rect::new(x + w - 72.0, ry, 60.0, 22.0);
         c.draw_button(save, "Save", true, !s.key_draft.can_save(), p);
         layout.hit_regions.push(HitRegion {
@@ -3597,13 +4443,21 @@ fn draw_models_pane(
         false,
         p.ink,
     );
-    c.draw_text_field(
-        Rect::new(x + 132.0, ry, w - 144.0, 22.0),
+    let local_url_rect = Rect::new(x + 132.0, ry, w - 144.0, 22.0);
+    let local_url_focused = s.focused_field == Some(SettingsTextField::LocalBaseUrl);
+    c.draw_text_field_interactive(
+        local_url_rect,
         &s.local_base_url,
         "",
         true,
+        local_url_focused,
+        local_url_focused && s.field_selected_all,
         p,
     );
+    layout.hit_regions.push(HitRegion {
+        id: "models:local_base_url".into(),
+        rect: local_url_rect,
+    });
 
     ry += 30.0;
     draw_row_divider(c, p, x, ry, w);
@@ -3617,13 +4471,21 @@ fn draw_models_pane(
         false,
         p.ink,
     );
-    c.draw_text_field(
-        Rect::new(x + 132.0, ry, w - 144.0, 22.0),
+    let custom_url_rect = Rect::new(x + 132.0, ry, w - 144.0, 22.0);
+    let custom_url_focused = s.focused_field == Some(SettingsTextField::CustomBaseUrl);
+    c.draw_text_field_interactive(
+        custom_url_rect,
         &s.custom_base_url,
         "Optional https:// gateway URL",
         true,
+        custom_url_focused,
+        custom_url_focused && s.field_selected_all,
         p,
     );
+    layout.hit_regions.push(HitRegion {
+        id: "models:custom_base_url".into(),
+        rect: custom_url_rect,
+    });
 
     card3.bottom() + 14.0
 }
@@ -3910,7 +4772,7 @@ fn draw_shortcut_slot_row(
         right_edge -= 68.0;
     }
     let chg = Rect::new(right_edge - 64.0, y, 64.0, 21.0);
-    c.draw_button(chg, if recording { "Cancel" } else { "Change" }, false, false, p);
+    c.draw_button(chg, if recording { "Cancel" } else { "Record" }, false, false, p);
     layout.hit_regions.push(HitRegion {
         id: format!("shortcuts:record:{slot:?}"),
         rect: chg,
@@ -4131,21 +4993,52 @@ fn draw_privacy_pane(
             ry += 6.0;
         }
     }
-    let app_pick = if s.app_notes.draft_app.is_empty() {
-        "Choose app"
+    let note_app_rect = Rect::new(x + 12.0, ry, 114.0, 22.0);
+    let note_app_focused = s.focused_field == Some(SettingsTextField::NoteApp);
+    if note_app_focused {
+        c.draw_text_field_interactive(
+            note_app_rect,
+            &s.app_notes.draft_app,
+            "App name",
+            false,
+            true,
+            s.field_selected_all,
+            p,
+        );
     } else {
-        s.app_notes.draft_app.as_str()
-    };
-    c.draw_picker(Rect::new(x + 12.0, ry, 114.0, 22.0), app_pick, p);
-    c.draw_text_field(
-        Rect::new(x + 132.0, ry, w - 218.0, 22.0),
+        let app_pick = if s.app_notes.draft_app.is_empty() {
+            "Choose app"
+        } else {
+            s.app_notes.draft_app.as_str()
+        };
+        c.draw_picker(note_app_rect, app_pick, p);
+    }
+    layout.hit_regions.push(HitRegion {
+        id: "privacy:note_app".into(),
+        rect: note_app_rect,
+    });
+    let note_body_rect = Rect::new(x + 132.0, ry, w - 218.0, 22.0);
+    let note_body_focused = s.focused_field == Some(SettingsTextField::NoteBody);
+    c.draw_text_field_interactive(
+        note_body_rect,
         &s.app_notes.draft_note,
         "One line, up to 200 chars",
         false,
+        note_body_focused,
+        note_body_focused && s.field_selected_all,
         p,
     );
+    layout.hit_regions.push(HitRegion {
+        id: "privacy:note_body".into(),
+        rect: note_body_rect,
+    });
     let add_btn = Rect::new(x + w - 80.0, ry, 68.0, 22.0);
-    c.draw_button(add_btn, "Add note", false, !s.app_notes.can_submit(), p);
+    let add_label = if s.app_notes.editing.is_some() {
+        "Save note"
+    } else {
+        "Add note"
+    };
+    c.draw_button(add_btn, add_label, false, !s.app_notes.can_submit(), p);
     layout.hit_regions.push(HitRegion {
         id: "privacy:add_note".into(),
         rect: add_btn,
@@ -4421,7 +5314,7 @@ fn draw_remove_notes_dialog(c: &mut Canvas, app: &str, p: &Palette, w: f32, h: f
 // ---------------------------------------------------------------------------
 
 /// Axis-aligned floating-point rectangle.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -5031,14 +5924,43 @@ impl Canvas {
     }
 
     pub fn draw_text_field(&mut self, r: Rect, text: &str, placeholder: &str, mono: bool, p: &Palette) {
+        self.draw_text_field_interactive(r, text, placeholder, mono, false, false, p);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_field_interactive(
+        &mut self,
+        r: Rect,
+        text: &str,
+        placeholder: &str,
+        mono: bool,
+        focused: bool,
+        selected_all: bool,
+        p: &Palette,
+    ) {
         self.fill_rounded_rect(r, radius::FIELD - 2.0, p.surface_sunken);
-        self.stroke_rounded_rect(r, radius::FIELD - 2.0, 0.8, p.hairline_strong);
+        self.stroke_rounded_rect(
+            r,
+            radius::FIELD - 2.0,
+            if focused { 1.6 } else { 0.8 },
+            if focused { p.canopy } else { p.hairline_strong },
+        );
+        let sz = if mono { type_scale::MONO } else { type_scale::CAPTION };
+        if selected_all && !text.is_empty() {
+            let sel_w = measure_text(text, sz, FontWeight::Regular, mono)
+                .min(r.w - 14.0)
+                .max(4.0);
+            self.fill_rounded_rect(
+                Rect::new(r.x + 5.0, r.y + 3.0, sel_w + 4.0, r.h - 6.0),
+                2.5,
+                p.canopy.with_alpha(0.22),
+            );
+        }
         let (shown, col) = if text.is_empty() {
             (placeholder, p.ink3)
         } else {
             (text, p.ink)
         };
-        let sz = if mono { type_scale::MONO } else { type_scale::CAPTION };
         self.draw_text_truncated(
             r.x + 7.0,
             r.y + (r.h - sz) * 0.5,
@@ -5049,6 +5971,15 @@ impl Canvas {
             mono,
             col,
         );
+        if focused && !selected_all {
+            let tw = if text.is_empty() {
+                0.0
+            } else {
+                measure_text(text, sz, FontWeight::Regular, mono)
+            };
+            let cx = (r.x + 8.0 + tw).min(r.right() - 5.0);
+            self.fill_rect(cx, r.y + 4.0, 1.4, r.h - 8.0, p.canopy);
+        }
     }
 
     pub fn draw_picker(&mut self, r: Rect, selected: &str, p: &Palette) {
