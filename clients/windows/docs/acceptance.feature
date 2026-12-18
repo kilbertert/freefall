@@ -120,6 +120,29 @@ Feature: Freefall for Windows has 1:1 parity with the macOS desktop app
       When "freefall-windows draw-shots <folder> --theme both" runs
       Then the folder holds 30 PNGs: 15 drawing scenes in Light and Dark
 
+  Rule: Live zero-argument GUI workflow and 60 FPS smoothness meet SLAs
+
+    Scenario: Zero-argument Freefall.exe runs onboarding, live popover, settings, history and clean exit
+      Given an isolated state directory and a loopback brain
+      When compiled "Freefall.exe" launches with zero CLI arguments
+      Then a visible 720x700 FreefallUiHostWindow opens in under 2000 ms with zero ConsoleWindowClass windows
+      And real Win32 mouse, keyboard and Ctrl+V input completes onboarding and persists "onboarded": true in settings.json
+      And FreefallTrayHostWindow is registered and the 360px Command Box Popover opens and connects live to the brain
+      When a second "Freefall.exe" launches with zero CLI arguments
+      Then the second process signals reopen and exits 0 within 3 seconds while the primary stays alive
+      When the user types a task in the live Command Box Popover and submits with Return
+      Then the overlay confirmation pill and live Popover task completion render visibly
+      And live Settings handles pane switching and WM_DPICHANGED 144 DPI (1.5x) scaling cleanly
+      And live History displays the completed task's six-clock breakdown
+      When Freefall quits cleanly
+      Then Freefall.exe and its managed brain exit 0 within 5 seconds with zero orphan processes
+
+    Scenario: 60 Hz overlay and WindowHost paint latencies meet smoothness SLAs
+      Given the live 60 Hz overlay and native WindowHost on Windows
+      When the 120-frame overlay animation, idle-skip check and 30-repaint WindowHost benchmark run
+      Then smoothness-report.json records overlay p95 under 8 ms, frames_skipped_idle greater than 0 and window paint p95 under 16 ms
+      And the live HWND screenshots and smoothness-report.json are uploaded as the windows-live-gui-proof artifact
+
   Rule: The installer is complete and reversible
 
     Scenario: Install, launch and uninstall
@@ -128,5 +151,12 @@ Feature: Freefall for Windows has 1:1 parity with the macOS desktop app
       Then Apps and features lists Freefall with its version
       And the Start menu entry launches bin\Freefall.exe without a console window
       And "freefall doctor" reports the installed app and its readiness
+      When installed "bin\Freefall.exe" launches with zero arguments on first run
+      Then FreefallTrayHostWindow and a visible FreefallUiHostWindow (>=700x680) appear within 8 seconds with zero ConsoleWindowClass windows
+      And a second zero-argument launch exits 0 within 5 seconds while the primary stays alive, and clean quit finishes within 5 seconds
+      When installed "bin\Freefall.exe" launches with zero arguments while onboarded with seeFreefall enabled
+      Then the visible 360px Command Box Popover and bundled brain\python\python.exe start within 15 seconds with zero ConsoleWindowClass windows
+      And PrintWindow captures a non-uniform PNG (>3 KB) at msi-live-popover-hwnd.png uploaded with the MSI as windows-msi-live-proof
+      And clean quit stops both Freefall.exe and bundled python.exe within 8 seconds with zero orphan processes
       When it is uninstalled
       Then the program folder and Start menu entry are gone
