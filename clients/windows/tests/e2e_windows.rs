@@ -1544,21 +1544,26 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
         gui::send_key(ov_win.hwnd, VK_ESCAPE);
     }
 
-    // Wait for task completion & persistence in history.json (countdown is 5s if Esc wasn't routed)
+    // Wait for terminal task persistence in history.json (declining Shift+Delete via Esc or
+    // fail-closed countdown records "state": "stopped" with step 6-clock timings).
     let hist_path = state_dir.join("history.json");
     let task_deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let raw = std::fs::read_to_string(&hist_path).unwrap_or_default();
-        if raw.contains("\"state\": \"done\"") || raw.contains("\"state\":\"done\"") {
+        let reached_terminal = raw.contains("\"state\": \"stopped\"")
+            || raw.contains("\"state\":\"stopped\"")
+            || raw.contains("\"state\": \"done\"")
+            || raw.contains("\"state\":\"done\"");
+        if reached_terminal && raw.contains("\"ended\"") {
             break;
         }
         assert!(
             Instant::now() < task_deadline,
-            "task did not complete and persist to history.json: {raw}"
+            "task did not reach terminal state and persist to history.json: {raw}"
         );
         std::thread::sleep(Duration::from_millis(150));
     }
-    eprintln!("live-gui e2e: task completed and persisted in history.json");
+    eprintln!("live-gui e2e: task reached terminal state and persisted in history.json");
 
     // Trigger reopen so Popover resizes & shows the completed task cleanly
     let _ = Command::new(app_bin).env("FREEFALL_STATE_DIR", &state_dir).status();
