@@ -71,6 +71,25 @@ impl Canvas {
         self.pixels.fill(0);
     }
 
+    /// Zero only the premultiplied RGBA pixels intersecting logical `rect`.
+    /// Avoids touching megabytes of transparent backdrop on 1080p/4K surfaces.
+    pub fn clear_rect(&mut self, rect: Rect) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, 0.0);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let row_bytes = (self.width as usize) * 4;
+        let start_col = (x0 as usize) * 4;
+        let end_col = (x1 as usize) * 4;
+        for py in (y0 as usize)..(y1 as usize) {
+            let base = py * row_bytes;
+            self.pixels[base + start_col..base + end_col].fill(0);
+        }
+    }
+
     pub fn set_clip(&mut self, rects: Option<Vec<Rect>>) {
         self.clip_rects = rects;
     }
@@ -163,6 +182,40 @@ impl Canvas {
         }
     }
 
+    /// Write premultiplied BGRA for pixels intersecting logical `rect` directly
+    /// into a matching Win32 DIB buffer, skipping untouched rows and columns.
+    pub fn write_premul_bgra_rect_into(&self, dst: &mut [u8], rect: Rect) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let expected_len = (self.width as usize) * (self.height as usize) * 4;
+        if dst.len() < expected_len {
+            self.write_premul_bgra_into(dst);
+            return;
+        }
+        let (x0, y0, x1, y1) = self.pixel_bounds(rect, 0.0);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let row_bytes = (self.width as usize) * 4;
+        let start_col = (x0 as usize) * 4;
+        let end_col = (x1 as usize) * 4;
+        for py in (y0 as usize)..(y1 as usize) {
+            let base = py * row_bytes;
+            let src_row = &self.pixels[base + start_col..base + end_col];
+            let dst_row = &mut dst[base + start_col..base + end_col];
+            let len = src_row.len() & !3;
+            let mut i = 0usize;
+            while i < len {
+                dst_row[i] = src_row[i + 2];
+                dst_row[i + 1] = src_row[i + 1];
+                dst_row[i + 2] = src_row[i];
+                dst_row[i + 3] = src_row[i + 3];
+                i += 4;
+            }
+        }
+    }
+
     /// Convert premultiplied RGBA into straight RGBA for PNG encoding.
     pub fn to_straight_rgba(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.pixels.len());
@@ -230,33 +283,118 @@ impl Canvas {
     }
 
     pub fn fill_rounded_rect(&mut self, rect: Rect, corner_r: f64, color: Rgba) {
+        if color.a <= 0.0005 {
+            return;
+        }
         let r = corner_r.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
         let (x0, y0, x1, y1) = self.pixel_bounds(rect, 2.0);
+        let cx = rect.mid_x();
+        let cy = rect.mid_y();
+        let hx = rect.width * 0.5 - r;
+        let hy = rect.height * 0.5 - r;
+        let scale = self.scale;
+        let inv_scale = 1.0 / scale;
+        let has_clip = self.clip_rects.is_some();
+        let width = self.width as usize;
+        let cr = color.r as f32;
+        let cg = color.g as f32;
+        let cb = color.b as f32;
+        let ca = color.a;
         for py in y0..y1 {
-            let ly = (py as f64 + 0.5) / self.scale;
+            let ly = (py as f64 + 0.5) * inv_scale;
+            let qy = (ly - cy).abs() - hy;
+            let row_base = (py as usize) * width;
             for px in x0..x1 {
-                let lx = (px as f64 + 0.5) / self.scale;
-                let d = sdf_rounded_rect(Point::new(lx, ly), rect, r);
-                let cov = self.aa_cov(d);
-                if cov > 0.0 {
+                let lx = (px as f64 + 0.5) * inv_scale;
+                let qx = (lx - cx).abs() - hx;
+                let d = if qx > 0.0 && qy > 0.0 {
+                    (qx * qx + qy * qy).sqrt() - r
+                } else {
+                    qx.max(qy) - r
+                };
+                let cov = (0.5 - d * scale).clamp(0.0, 1.0) as f32;
+                if cov <= 0.0 {
+                    continue;
+                }
+                if has_clip {
                     self.blend_pixel(px, py, color, cov);
+                } else {
+                    let sa = (ca * cov).clamp(0.0, 1.0);
+                    if sa <= 0.0005 {
+                        continue;
+                    }
+                    let idx = (row_base + px as usize) * 4;
+                    let inv = 1.0 - sa;
+                    self.pixels[idx] = (cr * sa + self.pixels[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 1] =
+                        (cg * sa + self.pixels[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 2] =
+                        (cb * sa + self.pixels[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 3] = (sa * 255.0 + self.pixels[idx + 3] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                 }
             }
         }
     }
 
     pub fn stroke_rounded_rect(&mut self, rect: Rect, corner_r: f64, stroke_w: f64, color: Rgba) {
+        if color.a <= 0.0005 {
+            return;
+        }
         let r = corner_r.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
         let half = stroke_w * 0.5;
         let (x0, y0, x1, y1) = self.pixel_bounds(rect, half + 2.0);
+        let cx = rect.mid_x();
+        let cy = rect.mid_y();
+        let hx = rect.width * 0.5 - r;
+        let hy = rect.height * 0.5 - r;
+        let scale = self.scale;
+        let inv_scale = 1.0 / scale;
+        let inner_skip = -(half + inv_scale);
+        let has_clip = self.clip_rects.is_some();
+        let width = self.width as usize;
+        let cr = color.r as f32;
+        let cg = color.g as f32;
+        let cb = color.b as f32;
+        let ca = color.a;
         for py in y0..y1 {
-            let ly = (py as f64 + 0.5) / self.scale;
+            let ly = (py as f64 + 0.5) * inv_scale;
+            let qy = (ly - cy).abs() - hy;
+            let row_base = (py as usize) * width;
             for px in x0..x1 {
-                let lx = (px as f64 + 0.5) / self.scale;
-                let d = sdf_rounded_rect(Point::new(lx, ly), rect, r).abs() - half;
-                let cov = self.aa_cov(d);
-                if cov > 0.0 {
+                let lx = (px as f64 + 0.5) * inv_scale;
+                let qx = (lx - cx).abs() - hx;
+                let d_rect = if qx > 0.0 && qy > 0.0 {
+                    (qx * qx + qy * qy).sqrt() - r
+                } else {
+                    qx.max(qy) - r
+                };
+                if d_rect < inner_skip {
+                    continue;
+                }
+                let d = d_rect.abs() - half;
+                let cov = (0.5 - d * scale).clamp(0.0, 1.0) as f32;
+                if cov <= 0.0 {
+                    continue;
+                }
+                if has_clip {
                     self.blend_pixel(px, py, color, cov);
+                } else {
+                    let sa = (ca * cov).clamp(0.0, 1.0);
+                    if sa <= 0.0005 {
+                        continue;
+                    }
+                    let idx = (row_base + px as usize) * 4;
+                    let inv = 1.0 - sa;
+                    self.pixels[idx] = (cr * sa + self.pixels[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 1] =
+                        (cg * sa + self.pixels[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 2] =
+                        (cb * sa + self.pixels[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 3] = (sa * 255.0 + self.pixels[idx + 3] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -312,19 +450,59 @@ impl Canvas {
         let pad = blur_r * 2.2 + 2.0;
         let (x0, y0, x1, y1) = self.pixel_bounds(shifted, pad);
         let sigma = (blur_r * 0.72).max(0.5);
+        let inv_sigma = 1.0 / sigma;
+        let max_d = sigma * 3.5;
+        let cx = shifted.mid_x();
+        let cy = shifted.mid_y();
+        let hx = shifted.width * 0.5 - r;
+        let hy = shifted.height * 0.5 - r;
+        let inv_scale = 1.0 / self.scale;
+        let has_clip = self.clip_rects.is_some();
+        let width = self.width as usize;
+        let cr = color.r as f32;
+        let cg = color.g as f32;
+        let cb = color.b as f32;
+        let ca = color.a;
         for py in y0..y1 {
-            let ly = (py as f64 + 0.5) / self.scale;
+            let ly = (py as f64 + 0.5) * inv_scale;
+            let qy = (ly - cy).abs() - hy;
+            let row_base = (py as usize) * width;
             for px in x0..x1 {
-                let lx = (px as f64 + 0.5) / self.scale;
-                let d = sdf_rounded_rect(Point::new(lx, ly), shifted, r);
+                let lx = (px as f64 + 0.5) * inv_scale;
+                let qx = (lx - cx).abs() - hx;
+                let d = if qx > 0.0 && qy > 0.0 {
+                    (qx * qx + qy * qy).sqrt() - r
+                } else {
+                    qx.max(qy) - r
+                };
                 let falloff = if d <= 0.0 {
                     1.0
+                } else if d > max_d {
+                    continue;
                 } else {
-                    let t = d / sigma;
+                    let t = d * inv_sigma;
                     (-0.5 * t * t).exp()
                 };
-                if falloff > 0.004 {
+                if falloff <= 0.004 {
+                    continue;
+                }
+                if has_clip {
                     self.blend_pixel(px, py, color, falloff as f32);
+                } else {
+                    let sa = (ca * falloff as f32).clamp(0.0, 1.0);
+                    if sa <= 0.0005 {
+                        continue;
+                    }
+                    let idx = (row_base + px as usize) * 4;
+                    let inv = 1.0 - sa;
+                    self.pixels[idx] = (cr * sa + self.pixels[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 1] =
+                        (cg * sa + self.pixels[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 2] =
+                        (cb * sa + self.pixels[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[idx + 3] = (sa * 255.0 + self.pixels[idx + 3] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -543,11 +721,14 @@ fn dist_to_segment(p: Point, a: Point, b: Point) -> f64 {
     let aby = b.y - a.y;
     let len2 = abx * abx + aby * aby;
     if len2 <= 1e-12 {
-        return p.distance(a);
+        let dx = p.x - a.x;
+        let dy = p.y - a.y;
+        return (dx * dx + dy * dy).sqrt();
     }
     let t = (((p.x - a.x) * abx + (p.y - a.y) * aby) / len2).clamp(0.0, 1.0);
-    let proj = Point::new(a.x + abx * t, a.y + aby * t);
-    p.distance(proj)
+    let dx = p.x - (a.x + abx * t);
+    let dy = p.y - (a.y + aby * t);
+    (dx * dx + dy * dy).sqrt()
 }
 
 fn point_in_triangle(p: Point, a: Point, b: Point, c: Point) -> bool {
@@ -565,25 +746,35 @@ fn point_in_triangle(p: Point, a: Point, b: Point, c: Point) -> bool {
 /// Exact signed distance function of `DropShape` in its canonical `28 x 28` box:
 /// circle `(16, 16, r=9)` union tangent cone to tip `(3, 3)`.
 pub fn sdf_drop_canonical(p: Point) -> f64 {
+    // Precomputed tangent angles for (TANGENT_UPPER - BODY_CENTER) and (TANGENT_LOWER - BODY_CENTER).
+    // (18.43 - 16.0, 7.34 - 16.0) -> atan2(-8.66, 2.43) = -1.2971316370392342
+    // (7.34 - 16.0, 18.43 - 16.0) -> atan2(2.43, -8.66) =  2.867927963834131
+    const A0: f64 = -1.297_131_637_039_234_2;
+    const A1: f64 = 2.867_927_963_834_131;
+
     let tip = Point::new(buddy::TIP.0, buddy::TIP.1);
     let center = Point::new(buddy::BODY_CENTER.0, buddy::BODY_CENTER.1);
     let t_upper = Point::new(buddy::TANGENT_UPPER.0, buddy::TANGENT_UPPER.1);
     let t_lower = Point::new(buddy::TANGENT_LOWER.0, buddy::TANGENT_LOWER.1);
     let r = buddy::BODY_RADIUS;
 
-    let d_center = p.distance(center);
+    let dcx = p.x - center.x;
+    let dcy = p.y - center.y;
+    let d_center = (dcx * dcx + dcy * dcy).sqrt();
     let inside = d_center <= r || point_in_triangle(p, tip, t_upper, t_lower);
 
     let d_seg1 = dist_to_segment(p, tip, t_upper);
     let d_seg2 = dist_to_segment(p, tip, t_lower);
 
-    let a0 = (t_upper.y - center.y).atan2(t_upper.x - center.x);
-    let a1 = (t_lower.y - center.y).atan2(t_lower.x - center.x);
-    let ang = (p.y - center.y).atan2(p.x - center.x);
-    let d_arc = if ang >= a0 && ang <= a1 {
+    let ang = dcy.atan2(dcx);
+    let d_arc = if (A0..=A1).contains(&ang) {
         (d_center - r).abs()
     } else {
-        p.distance(t_upper).min(p.distance(t_lower))
+        let udx = p.x - t_upper.x;
+        let udy = p.y - t_upper.y;
+        let ldx = p.x - t_lower.x;
+        let ldy = p.y - t_lower.y;
+        (udx * udx + udy * udy).sqrt().min((ldx * ldx + ldy * ldy).sqrt())
     };
 
     let boundary_dist = d_seg1.min(d_seg2).min(d_arc);
@@ -1484,16 +1675,9 @@ pub fn render_buddy(canvas: &mut Canvas, p: BuddyDrawParams) {
         canvas.stroke_circle(center_canvas, br, 2.0 * p.scale, pal.landed.with_alpha(ba));
     }
 
-    // 3. Transform helper: canvas-local point -> canonical 28x28 Drop point.
+    // 3. Transform parameters: canvas-local point -> canonical 28x28 Drop point.
     let rad = -p.tilt_deg.to_radians();
     let (sin_r, cos_r) = rad.sin_cos();
-    let to_canonical = |pt: Point| -> Point {
-        let dx = (pt.x - center_canvas.x) / total_scale;
-        let dy = (pt.y - center_canvas.y) / total_scale;
-        let rx = dx * cos_r - dy * sin_r;
-        let ry = dx * sin_r + dy * cos_r;
-        Point::new(rx + anchor.x, ry + anchor.y)
-    };
 
     let (glow_color, glow_r, glow_y) = p.state.glow(p.scheme);
     let body_stops = gradient::body_colors(p.state, p.scheme);
@@ -1522,25 +1706,55 @@ pub fn render_buddy(canvas: &mut Canvas, p: BuddyDrawParams) {
     let spec_ang = (45.0_f64).to_radians();
     let (sp_sin, sp_cos) = spec_ang.sin_cos();
 
+    let inv_scale = 1.0 / canvas.scale;
+    let inv_total = 1.0 / total_scale;
+    let inv_sigma = 1.0 / sigma;
+    let max_shadow_d = sigma * 3.5;
+    let shadow_margin = max_shadow_d * inv_total;
+    let body_margin = (buddy::HIGH_CONTRAST_STROKE_WIDTH * 0.5 + 1.5 * inv_scale * inv_total).max(2.5);
+    // Precompute canonical offset corresponding to world (0, -glow_y * total_scale).
+    let sh_dx = glow_y * sin_r;
+    let sh_dy = -glow_y * cos_r;
+
     for py in y0..y1 {
-        let ly = (py as f64 + 0.5) / canvas.scale;
+        let ly = (py as f64 + 0.5) * inv_scale;
+        let dy_w = (ly - center_canvas.y) * inv_total;
         for px in x0..x1 {
-            let lx = (px as f64 + 0.5) / canvas.scale;
+            let lx = (px as f64 + 0.5) * inv_scale;
+            let dx_w = (lx - center_canvas.x) * inv_total;
+            let cp = Point::new(
+                dx_w * cos_r - dy_w * sin_r + anchor.x,
+                dx_w * sin_r + dy_w * cos_r + anchor.y,
+            );
 
             // Drop glow shadow (offset by glow_y downward).
-            let shadow_c = to_canonical(Point::new(lx, ly - glow_y * total_scale));
-            let d_shadow = sdf_drop_canonical(shadow_c) * total_scale;
-            let sh_falloff = if d_shadow <= 0.0 {
-                1.0
-            } else {
-                let t = d_shadow / sigma;
-                (-0.5 * t * t).exp()
-            };
-            if sh_falloff > 0.004 {
-                canvas.blend_pixel(px, py, glow_color, sh_falloff as f32);
+            let shadow_c = Point::new(cp.x + sh_dx, cp.y + sh_dy);
+            if shadow_c.x >= 3.0 - shadow_margin
+                && shadow_c.x <= 25.0 + shadow_margin
+                && shadow_c.y >= 3.0 - shadow_margin
+                && shadow_c.y <= 25.0 + shadow_margin
+            {
+                let d_shadow = sdf_drop_canonical(shadow_c) * total_scale;
+                let sh_falloff = if d_shadow <= 0.0 {
+                    1.0
+                } else if d_shadow > max_shadow_d {
+                    0.0
+                } else {
+                    let t = d_shadow * inv_sigma;
+                    (-0.5 * t * t).exp()
+                };
+                if sh_falloff > 0.004 {
+                    canvas.blend_pixel(px, py, glow_color, sh_falloff as f32);
+                }
             }
 
-            let cp = to_canonical(Point::new(lx, ly));
+            if cp.x < 3.0 - body_margin
+                || cp.x > 25.0 + body_margin
+                || cp.y < 3.0 - body_margin
+                || cp.y > 25.0 + body_margin
+            {
+                continue;
+            }
             let d_can = sdf_drop_canonical(cp);
             let d_world = d_can * total_scale;
 
@@ -2399,4 +2613,692 @@ pub fn crc32_two(head: &[u8], body: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+// ---------------------------------------------------------------------------
+// Dirty-Rect Geometry, Visual Signature & Performance / HiDPI Helpers
+// ---------------------------------------------------------------------------
+
+/// Default safety padding (logical DIPs) applied around dirty-rect unions so
+/// anti-aliased fringes and sub-pixel rounding never leave ghost trails.
+pub const DIRTY_RECT_PAD: f64 = 4.0;
+
+fn union_rect_raw(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.max_x().max(b.max_x());
+    let y1 = a.max_y().max(b.max_y());
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn include_dirty(acc: &mut Option<Rect>, r: Rect) {
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return;
+    }
+    *acc = Some(match *acc {
+        Some(prev) => union_rect_raw(prev, r),
+        None => r,
+    });
+}
+
+fn clamp_rect_to_size(r: Rect, size: Size) -> Option<Rect> {
+    let x0 = r.x.clamp(0.0, size.width);
+    let y0 = r.y.clamp(0.0, size.height);
+    let x1 = r.max_x().clamp(0.0, size.width);
+    let y1 = r.max_y().clamp(0.0, size.height);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+/// Union `prev` and `next` dirty rects and expand by `pad` logical DIPs on all sides.
+pub fn union_dirty_rects(prev: Option<Rect>, next: Option<Rect>, pad: f64) -> Option<Rect> {
+    let merged = match (prev, next) {
+        (Some(a), Some(b)) => Some(union_rect_raw(a, b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }?;
+    Some(merged.inset_by(-pad.max(0.0), -pad.max(0.0)))
+}
+
+/// Compute the conservative monitor-local logical bounding rectangle covering
+/// every pixel that [`render_overlay_frame`] can draw for `model` on the monitor
+/// at `(monitor_origin, monitor_size)`. Returns `None` when nothing intersects
+/// this monitor.
+pub fn compute_dirty_rect(model: &BuddyModel, monitor_origin: Point, monitor_size: Size) -> Option<Rect> {
+    if monitor_size.width <= 0.0 || monitor_size.height <= 0.0 {
+        return None;
+    }
+    let pose = &model.pose;
+    let time = pose.time;
+    let tip = pose.tip - monitor_origin;
+    let center = Point::new(tip.x + buddy::TIP_TO_CENTER.0, tip.y + buddy::TIP_TO_CENTER.1);
+    let screen_local = Rect::new(0.0, 0.0, monitor_size.width, monitor_size.height);
+    let screen_global = Rect::new(
+        monitor_origin.x,
+        monitor_origin.y,
+        monitor_size.width,
+        monitor_size.height,
+    );
+    let owns_tip = screen_local.contains_half_open(tip);
+    let on_screen = owns_tip || screen_local.inset_by(-28.0, -28.0).contains(tip);
+
+    let mut acc: Option<Rect> = None;
+
+    // 1. Legacy Ink layer.
+    for ink in &model.ink {
+        if ink.opacity(time) <= 0.005 {
+            continue;
+        }
+        let r = ink.rect.offset_by(-monitor_origin.x, -monitor_origin.y);
+        let bounds = match ink.shape {
+            InkShape::Circle => r.inset_by(-6.0, -6.0),
+            InkShape::Highlight => r.inset_by(-8.0, -8.0),
+            InkShape::Arrow => {
+                if let Some(end) = ink.end {
+                    let a = r.origin();
+                    let b = end - monitor_origin;
+                    let min_x = a.x.min(b.x);
+                    let min_y = a.y.min(b.y);
+                    let max_x = a.x.max(b.x);
+                    let max_y = a.y.max(b.y);
+                    Rect::new(min_x, min_y, (max_x - min_x).max(0.1), (max_y - min_y).max(0.1)).inset_by(-22.0, -22.0)
+                } else {
+                    Rect::ZERO
+                }
+            }
+            InkShape::Label => {
+                if let Some(txt) = &ink.text
+                    && !txt.is_empty()
+                {
+                    let fitted = truncate_text_to_width(txt, typography::HEADLINE.size, 280.0);
+                    let tw = measure_text(&fitted, typography::HEADLINE.size).min(280.0);
+                    let w = tw + 20.0;
+                    let h = typography::HEADLINE.size + 12.0;
+                    let below = r.max_y() + 10.0 + h < monitor_size.height;
+                    let x = (r.mid_x() - w * 0.5).clamp(8.0, (monitor_size.width - w - 8.0).max(8.0));
+                    let y = if below { r.max_y() + 10.0 } else { r.min_y() - 10.0 - h };
+                    Rect::new(x, y, w, h).inset_by(-4.0, -4.0)
+                } else {
+                    Rect::ZERO
+                }
+            }
+            InkShape::Text => {
+                if let Some(txt) = &ink.text
+                    && !txt.is_empty()
+                {
+                    let tw = measure_text(txt, typography::HEADLINE.size);
+                    let th = typography::HEADLINE.size * 1.4;
+                    Rect::new(
+                        r.mid_x() - tw * 0.5,
+                        r.mid_y() - typography::HEADLINE.size * 0.5,
+                        tw,
+                        th,
+                    )
+                    .inset_by(-6.0, -6.0)
+                } else {
+                    Rect::ZERO
+                }
+            }
+            InkShape::Rect => r.inset_by(-5.0, -5.0),
+        };
+        include_dirty(&mut acc, bounds);
+    }
+
+    // 2. Flight trail dots.
+    for dot in &pose.trail {
+        let p = dot.point - monitor_origin;
+        let rad = dot.size * 0.5 + 3.0;
+        include_dirty(&mut acc, Rect::new(p.x - rad, p.y - rad, rad * 2.0, rad * 2.0));
+    }
+
+    // 3. Click landing ripple.
+    if let Some(rip) = model.ripple {
+        let (scale, op) = rip.params(time);
+        if op > 0.005 {
+            let p = rip.point - monitor_origin;
+            let rad = Ripple::BASE_DIAMETER * 0.5 * scale + Ripple::STROKE_WIDTH * 0.5 + 3.0;
+            include_dirty(&mut acc, Rect::new(p.x - rad, p.y - rad, rad * 2.0, rad * 2.0));
+        }
+    }
+
+    // 4. Companion Buddy body + glow + listening rings + done burst.
+    if model.visible && on_screen {
+        let box_origin = Point::new(tip.x - buddy::TIP.0 + pose.shake, tip.y - buddy::TIP.1);
+        let total_scale = pose.scale * (1.0 + 0.035 * pose.breath);
+        let center_canvas = Point::new(
+            box_origin.x + buddy::BODY_CENTER.0 * pose.scale,
+            box_origin.y + buddy::BODY_CENTER.1 * pose.scale - 1.5 * pose.breath * pose.scale,
+        );
+        let (_, glow_r, glow_y) = model.state.glow(ColorScheme::Light);
+        let pad = (glow_r * 2.4 + 20.0) * total_scale + 3.0;
+        include_dirty(
+            &mut acc,
+            Rect::new(
+                center_canvas.x - pad,
+                center_canvas.y - pad,
+                pad * 2.0,
+                pad * 2.0 + glow_y * total_scale,
+            ),
+        );
+
+        if model.state == BuddyState::Listening {
+            let ring_r = 11.0 * pose.scale * (1.3 + model.mic_level * 1.3).max(1.3) + 1.6 * pose.scale + 3.0;
+            include_dirty(
+                &mut acc,
+                Rect::new(
+                    center_canvas.x - ring_r,
+                    center_canvas.y - ring_r,
+                    ring_r * 2.0,
+                    ring_r * 2.0,
+                ),
+            );
+        }
+
+        if let Some(b) = model.burst_start {
+            let elapsed = time - b;
+            if (0.0..0.6).contains(&elapsed) {
+                let br = 11.0 * pose.scale * (0.6 + 1.6 * (elapsed / 0.6)) + 2.0 * pose.scale + 3.0;
+                include_dirty(
+                    &mut acc,
+                    Rect::new(center_canvas.x - br, center_canvas.y - br, br * 2.0, br * 2.0),
+                );
+            }
+        }
+
+        // 5. Speech / transcript bubble (single monitor owning `tip`).
+        if owns_tip {
+            if let Some(b) = &model.bubble
+                && b.opacity(time) > 0.005
+            {
+                let shown = b.visible_text(time);
+                let lines = wrap_text(
+                    shown,
+                    typography::BUBBLE.size,
+                    Bubble::MAX_TEXT_WIDTH,
+                    Bubble::LINE_LIMIT,
+                );
+                let max_line_w = lines
+                    .iter()
+                    .map(|l| measure_text(l, typography::BUBBLE.size))
+                    .fold(0.0_f64, f64::max)
+                    .max(24.0);
+                let caret_extra = if b.style == BubbleStyle::Transcript { 4.0 } else { 0.0 };
+                let line_h = typography::BUBBLE.size * 1.32;
+                let body_w = (max_line_w + caret_extra + 24.0).min(240.0);
+                let body_h = (lines.len().max(1) as f64 * line_h + 18.0).min(Bubble::CONTAINER_HEIGHT);
+                let layout = Bubble::layout(center, monitor_size);
+                let dy = b.y_offset(time);
+                let body_x = if layout.tail_on_left {
+                    center.x + Bubble::EDGE_GAP
+                } else {
+                    center.x - Bubble::EDGE_GAP - body_w
+                };
+                let body_rect = Rect::new(body_x, center.y - body_h * 0.5 + dy, body_w, body_h);
+                // Covers Bubble tail (8 DIP) and FloatingSurface shadow (blur 9 * 2.2 + 2 + y_off 6).
+                include_dirty(
+                    &mut acc,
+                    Rect::new(
+                        body_rect.x - 24.0,
+                        body_rect.y - 24.0,
+                        body_rect.width + 48.0,
+                        body_rect.height + 54.0,
+                    ),
+                );
+            }
+
+            // 6. Active pill (Confirm or Label) + FloatingSurface shadow.
+            if let Some(global_layout) = model.pill_layout_with(screen_global, measure_text) {
+                let local_frame = global_layout.frame().offset_by(-monitor_origin.x, -monitor_origin.y);
+                include_dirty(
+                    &mut acc,
+                    Rect::new(
+                        local_frame.x - 24.0,
+                        local_frame.y - 24.0,
+                        local_frame.width + 48.0,
+                        local_frame.height + 54.0,
+                    ),
+                );
+            }
+        }
+    }
+
+    acc.and_then(|r| clamp_rect_to_size(r, monitor_size))
+}
+
+struct Fnv64(u64);
+
+impl Fnv64 {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    #[inline]
+    fn write_u8(&mut self, b: u8) {
+        self.0 ^= b as u64;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_i64(&mut self, v: i64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_q(&mut self, v: f64, scale: f64) {
+        let q = if v.is_finite() {
+            (v * scale).round() as i64
+        } else {
+            i64::MIN
+        };
+        self.write_i64(q);
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+}
+
+/// Deterministic 64-bit visual fingerprint of everything [`render_overlay_frame`]
+/// draws for `(model, scheme, a11y)`.
+///
+/// When two consecutive ticks produce the same signature, zero pixels would
+/// change so rasterization and `UpdateLayeredWindow` can be skipped completely.
+pub fn visual_signature(model: &BuddyModel, scheme: ColorScheme, a11y: AccessibilitySettings) -> u64 {
+    let mut h = Fnv64::new();
+    let time = model.pose.time;
+
+    h.write_u8(match scheme {
+        ColorScheme::Light => 0,
+        ColorScheme::Dark => 1,
+    });
+    h.write_u8(
+        (a11y.reduce_motion as u8)
+            | ((a11y.reduce_transparency as u8) << 1)
+            | ((a11y.increase_contrast as u8) << 2)
+            | ((a11y.force_solid as u8) << 3)
+            | ((model.visible as u8) << 4),
+    );
+
+    // 1. Legacy Ink layer.
+    h.write_u64(model.ink.len() as u64);
+    for ink in &model.ink {
+        let op = ink.opacity(time);
+        if op <= 0.005 {
+            continue;
+        }
+        h.write_u64(ink.id);
+        h.write_u8(ink.shape as u8);
+        h.write_q(ink.rect.x, 32.0);
+        h.write_q(ink.rect.y, 32.0);
+        h.write_q(ink.rect.width, 32.0);
+        h.write_q(ink.rect.height, 32.0);
+        h.write_u8(ink.color.r);
+        h.write_u8(ink.color.g);
+        h.write_u8(ink.color.b);
+        h.write_q(ink.color.a as f64, 255.0);
+        h.write_q(op, 255.0);
+        if let Some(end) = ink.end {
+            h.write_u8(1);
+            h.write_q(end.x, 32.0);
+            h.write_q(end.y, 32.0);
+        } else {
+            h.write_u8(0);
+        }
+        if let Some(txt) = &ink.text {
+            h.write_u8(1);
+            h.write_str(txt);
+        } else {
+            h.write_u8(0);
+        }
+        if let Some(clips) = &ink.clip {
+            h.write_u64(clips.len() as u64);
+            for c in clips {
+                h.write_q(c.x, 16.0);
+                h.write_q(c.y, 16.0);
+                h.write_q(c.width, 16.0);
+                h.write_q(c.height, 16.0);
+            }
+        } else {
+            h.write_u64(0);
+        }
+    }
+
+    // 2. Trail dots (only rendered when !reduce_motion).
+    if !a11y.reduce_motion {
+        h.write_u64(model.pose.trail.len() as u64);
+        for dot in &model.pose.trail {
+            h.write_q(dot.point.x, 32.0);
+            h.write_q(dot.point.y, 32.0);
+            h.write_q(dot.size, 32.0);
+            h.write_q(dot.alpha, 255.0);
+        }
+    }
+
+    // 3. Click landing ripple.
+    if let Some(rip) = model.ripple {
+        let (scale, op) = rip.params(time);
+        if op > 0.005 {
+            h.write_u8(1);
+            h.write_q(rip.point.x, 32.0);
+            h.write_q(rip.point.y, 32.0);
+            h.write_q(scale, 128.0);
+            h.write_q(op, 255.0);
+        } else {
+            h.write_u8(0);
+        }
+    } else {
+        h.write_u8(0);
+    }
+
+    // 4-6. Buddy, Bubble, Pill (only affect pixels when `model.visible`).
+    if model.visible {
+        h.write_u8(model.state as u8);
+        h.write_str(&model.label_text);
+        h.write_q(model.pose.tip.x, 64.0);
+        h.write_q(model.pose.tip.y, 64.0);
+        h.write_q(model.pose.tilt, 32.0);
+        h.write_q(model.pose.scale, 128.0);
+        h.write_q(if a11y.reduce_motion { 0.0 } else { model.pose.breath }, 32.0);
+        h.write_q(model.pose.shake, 64.0);
+
+        // Thinking diagonal shimmer sweep.
+        if model.state == BuddyState::Thinking && !a11y.reduce_motion {
+            h.write_q(BuddyModel::shimmer_offset(time), 4.0);
+        }
+
+        // Listening mic rings + pulsing label dot.
+        if model.state == BuddyState::Listening {
+            h.write_q(model.mic_level, 64.0);
+            let dot_alpha = 0.55 + 0.45 * (2.0 * PI * time / 1.2).cos();
+            h.write_q(dot_alpha, 64.0);
+        }
+
+        // Done burst ring.
+        if let Some(b) = model.burst_start {
+            let elapsed = time - b;
+            if (0.0..0.6).contains(&elapsed) {
+                h.write_u8(1);
+                h.write_q(elapsed, 60.0);
+            } else {
+                h.write_u8(0);
+            }
+        } else {
+            h.write_u8(0);
+        }
+
+        // Speech / transcript bubble.
+        if let Some(b) = &model.bubble {
+            let op = b.opacity(time);
+            if op > 0.005 {
+                h.write_u8(1);
+                h.write_u8(b.style as u8);
+                h.write_u64(b.visible_chars(time) as u64);
+                h.write_str(&b.text);
+                h.write_q(op, 255.0);
+                h.write_u8(b.caret_visible(time) as u8);
+            } else {
+                h.write_u8(0);
+            }
+        } else {
+            h.write_u8(0);
+        }
+
+        // Confirmation countdown pill.
+        if let Some(c) = &model.confirm {
+            h.write_u8(1);
+            h.write_str(&c.id);
+            h.write_str(&c.summary);
+            h.write_u8(c.is_hovering() as u8);
+            h.write_u64(c.display_seconds(time));
+            let frac = if c.total > 0.0 {
+                c.remaining(time) / c.total
+            } else {
+                0.0
+            };
+            h.write_q(frac, 360.0);
+        } else {
+            h.write_u8(0);
+        }
+    }
+
+    h.0
+}
+
+/// True when `model` has an active time-driven visual animation (flight, shimmer,
+/// listening rings/pulse, burst, ripple, error shake, bubble typing/fade/caret,
+/// un-hovered confirm countdown, or fading ink).
+pub fn is_overlay_animating(model: &BuddyModel, a11y: AccessibilitySettings) -> bool {
+    let time = model.pose.time;
+    if model.flight().is_some() || !model.pose.trail.is_empty() {
+        return true;
+    }
+    if let Some(rip) = model.ripple
+        && rip.params(time).1 > 0.005
+    {
+        return true;
+    }
+    if model
+        .ink
+        .iter()
+        .any(|i| i.fade > 0.0 && time >= i.until - i.fade && time <= i.until)
+    {
+        return true;
+    }
+    if !model.visible {
+        return false;
+    }
+    if model.state == BuddyState::Thinking && !a11y.reduce_motion {
+        return true;
+    }
+    if model.state == BuddyState::Listening {
+        return true;
+    }
+    if let Some(b) = model.burst_start
+        && (0.0..0.6).contains(&(time - b))
+    {
+        return true;
+    }
+    if model.pose.shake.abs() > 1e-4 {
+        return true;
+    }
+    if let Some(b) = &model.bubble {
+        if b.style == BubbleStyle::Transcript {
+            return true;
+        }
+        let elapsed = time - b.start;
+        if elapsed < b.typed_duration() || time >= b.fade_start() {
+            return true;
+        }
+    }
+    if let Some(c) = &model.confirm
+        && !c.is_hovering()
+        && c.remaining(time) > 0.0
+    {
+        return true;
+    }
+    false
+}
+
+/// Runtime performance telemetry snapshot for the 60 Hz overlay renderer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayPerfSnapshot {
+    pub frames_rendered: u64,
+    pub frames_skipped_idle: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+/// Runtime paint telemetry snapshot for a native `WindowHost`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowPaintSnapshot {
+    pub paint_count: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
+}
+
+const PERF_RING_CAP: usize = 1024;
+
+/// Fixed-memory rolling latency tracker for overlay ticks and window paints.
+#[derive(Debug, Clone)]
+pub struct LatencyTracker {
+    rendered: u64,
+    skipped_idle: u64,
+    max_us: u64,
+    samples: Vec<u64>,
+    write_idx: usize,
+}
+
+impl Default for LatencyTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyTracker {
+    pub fn new() -> Self {
+        Self {
+            rendered: 0,
+            skipped_idle: 0,
+            max_us: 0,
+            samples: Vec::with_capacity(64),
+            write_idx: 0,
+        }
+    }
+
+    pub fn record_rendered(&mut self, duration_us: u64) {
+        self.rendered = self.rendered.saturating_add(1);
+        self.max_us = self.max_us.max(duration_us);
+        if self.samples.len() < PERF_RING_CAP {
+            self.samples.push(duration_us);
+        } else {
+            self.samples[self.write_idx] = duration_us;
+            self.write_idx = (self.write_idx + 1) % PERF_RING_CAP;
+        }
+    }
+
+    pub fn record_skipped_idle(&mut self) {
+        self.skipped_idle = self.skipped_idle.saturating_add(1);
+    }
+
+    fn percentiles(&self) -> (u64, u64, u64) {
+        if self.samples.is_empty() {
+            return (0, 0, 0);
+        }
+        let mut sorted = self.samples.clone();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let at = |pct: usize| -> u64 {
+            let rank = (n * pct).div_ceil(100).saturating_sub(1).min(n - 1);
+            sorted[rank]
+        };
+        (at(50), at(95), at(99))
+    }
+
+    pub fn overlay_snapshot(&self) -> OverlayPerfSnapshot {
+        let (p50_us, p95_us, p99_us) = self.percentiles();
+        OverlayPerfSnapshot {
+            frames_rendered: self.rendered,
+            frames_skipped_idle: self.skipped_idle,
+            p50_us,
+            p95_us,
+            p99_us,
+            max_us: self.max_us,
+        }
+    }
+
+    pub fn paint_snapshot(&self) -> WindowPaintSnapshot {
+        let (p50_us, p95_us, _) = self.percentiles();
+        WindowPaintSnapshot {
+            paint_count: self.rendered,
+            p50_us,
+            p95_us,
+            max_us: self.max_us,
+        }
+    }
+}
+
+/// Computed Direct2D / GDI HiDPI presentation geometry for a native window host.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HidpiPresentation {
+    /// Physical render target width in device pixels (`>= 1`).
+    pub target_width_px: u32,
+    /// Physical render target height in device pixels (`>= 1`).
+    pub target_height_px: u32,
+    /// Render target DPI (`96.0 * window_dpi_scale`).
+    pub target_dpi: f32,
+    /// Destination width in logical DIPs (`target_width_px / window_dpi_scale`).
+    pub dest_width_dip: f32,
+    /// Destination height in logical DIPs (`target_height_px / window_dpi_scale`).
+    pub dest_height_dip: f32,
+    /// True when canvas pixel size differs from physical client size (use linear/halftone).
+    pub needs_scaling: bool,
+}
+
+/// Compute exact HiDPI target pixel dimensions, DPI, logical destination rect,
+/// and interpolation mode for presenting a `canvas` into a physical client rect.
+///
+/// Guarantees every painted control aligns 1:1 with `lparam_point_dip` mouse
+/// coordinates across 100%, 125%, 150%, 175%, 200%, and 250% Windows DPI.
+pub fn compute_hidpi_presentation(
+    canvas_w_px: u32,
+    canvas_h_px: u32,
+    client_w_px: u32,
+    client_h_px: u32,
+    window_dpi_scale: f32,
+) -> HidpiPresentation {
+    let scale = if window_dpi_scale.is_finite() && window_dpi_scale > 0.25 {
+        window_dpi_scale
+    } else {
+        1.0
+    };
+    let target_width_px = if client_w_px > 0 {
+        client_w_px
+    } else {
+        canvas_w_px.max(1)
+    };
+    let target_height_px = if client_h_px > 0 {
+        client_h_px
+    } else {
+        canvas_h_px.max(1)
+    };
+    HidpiPresentation {
+        target_width_px,
+        target_height_px,
+        target_dpi: 96.0 * scale,
+        dest_width_dip: target_width_px as f32 / scale,
+        dest_height_dip: target_height_px as f32 / scale,
+        needs_scaling: canvas_w_px != target_width_px || canvas_h_px != target_height_px,
+    }
+}
+
+/// Map a physical client pixel `(px, py)` into logical DIPs using the exact
+/// inverse of [`compute_hidpi_presentation`] (matching `lparam_point_dip`).
+pub fn physical_client_to_dip(px: f32, py: f32, window_dpi_scale: f32) -> (f32, f32) {
+    let scale = if window_dpi_scale.is_finite() && window_dpi_scale > 0.25 {
+        window_dpi_scale
+    } else {
+        1.0
+    };
+    (px / scale, py / scale)
 }

@@ -12,16 +12,21 @@
 //! - Mouse move/hover/click/wheel, Tab focus, Esc dismiss, clipboard shortcuts
 //!   (`Ctrl+V/C/X/A/Z/Y`), and native IME composition input.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::ptr::null_mut;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -29,8 +34,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, EnumDisplayMonitors, GetMonitorInfoW,
-    HDC, HMONITOR, InvalidateRect, MONITORINFO, PAINTSTRUCT, SRCCOPY, ScreenToClient, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+    EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HALFTONE, HBITMAP, HDC, HMONITOR, InvalidateRect, MONITORINFO,
+    PAINTSTRUCT, SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -44,23 +50,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetClientRect, GetMessageW, IDC_ARROW, IsWindow, LoadCursorW, MSG, PostQuitMessage,
-    RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowDisplayAffinity,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
+    IDC_ARROW, IsWindow, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WA_INACTIVE,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
+use crate::overlay::render::LatencyTracker;
+pub use crate::overlay::render::{HidpiPresentation, WindowPaintSnapshot, compute_hidpi_presentation};
 use crate::ui::canvas::{Canvas, Point, Rect};
 use crate::ui::disclosure::{DISCLOSURE_HEIGHT, DISCLOSURE_WIDTH};
 use crate::ui::popover::CommandBox;
-use crate::ui::theme::{Accessibility, ThemeMode};
+use crate::ui::theme::{Accessibility, BuddyState, Palette, ThemeMode};
 
 const HOST_CLASS_NAME: &str = "FreefallUiHostWindow";
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -213,8 +222,119 @@ pub trait HostHandler {
     fn on_event(&mut self, event: HostEvent, host: &HostHandle);
 }
 
+struct WindowTelemetry {
+    last_canvas: Mutex<Option<Canvas>>,
+    paint_tracker: Mutex<LatencyTracker>,
+}
+
+impl WindowTelemetry {
+    fn new() -> Self {
+        Self {
+            last_canvas: Mutex::new(None),
+            paint_tracker: Mutex::new(LatencyTracker::new()),
+        }
+    }
+}
+
+fn telemetry_registry() -> &'static Mutex<HashMap<isize, Arc<WindowTelemetry>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<isize, Arc<WindowTelemetry>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_window_telemetry(hwnd: HWND, telemetry: Arc<WindowTelemetry>) {
+    let key = hwnd.0 as isize;
+    if key == 0 {
+        return;
+    }
+    if let Ok(mut map) = telemetry_registry().lock() {
+        map.insert(key, telemetry);
+    }
+}
+
+fn unregister_window_telemetry(hwnd_key: isize) {
+    if hwnd_key == 0 {
+        return;
+    }
+    if let Ok(mut map) = telemetry_registry().lock() {
+        map.remove(&hwnd_key);
+    }
+}
+
+fn lookup_window_telemetry(hwnd: HWND) -> Option<Arc<WindowTelemetry>> {
+    let key = hwnd.0 as isize;
+    if key == 0 {
+        return None;
+    }
+    telemetry_registry().lock().ok()?.get(&key).cloned()
+}
+
+/// Build a crisp 32-bit ARGB Canopy Drop window `HICON` at `size_px` (`16` for
+/// `ICON_SMALL`, `32` for `ICON_BIG`). Caller owns the returned `HICON` and must
+/// release it with `DestroyIcon`.
+pub fn build_canopy_window_hicon(size_px: u32) -> Result<HICON, String> {
+    let size = size_px.clamp(16, 64);
+    let mut canvas = Canvas::new(size as f32, size as f32, 1.0);
+    let palette = Palette::for_mode(ThemeMode::Light);
+    let pad = (size as f32 * 0.08).max(1.0);
+    canvas.draw_drop_mark(pad, pad, size as f32 - pad * 2.0, &palette, BuddyState::Idle);
+    let bgra = canvas.to_bgra_premultiplied();
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32), // top-down 32bpp BGRA DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // SAFETY: creates temporary 32bpp color DIB + 1bpp zero mask, constructs HICON via
+    // CreateIconIndirect, and immediately frees both temporary HBITMAP handles.
+    unsafe {
+        let mut bits: *mut c_void = null_mut();
+        let color_bmp: HBITMAP = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|e| format!("window icon CreateDIBSection: {e}"))?;
+        if bits.is_null() {
+            let _ = DeleteObject(color_bmp.into());
+            return Err("window icon CreateDIBSection returned null pixel buffer".into());
+        }
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+
+        let mask_stride = (size as usize).div_ceil(16) * 2;
+        let mask_bits = vec![0u8; mask_stride * (size as usize)];
+        let mask_bmp: HBITMAP = CreateBitmap(
+            size as i32,
+            size as i32,
+            1,
+            1,
+            Some(mask_bits.as_ptr() as *const c_void),
+        );
+        if mask_bmp.is_invalid() {
+            let _ = DeleteObject(color_bmp.into());
+            return Err("window icon CreateBitmap failed".into());
+        }
+
+        let icon_info = ICONINFO {
+            fIcon: TRUE,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&icon_info).map_err(|e| format!("window icon CreateIconIndirect: {e}"));
+        let _ = DeleteObject(color_bmp.into());
+        let _ = DeleteObject(mask_bmp.into());
+        icon
+    }
+}
+
 /// Lightweight handle passed into [`HostHandler::on_event`] so views can
-/// trigger redraws, resize, copy to clipboard, or close/hide the window.
+/// trigger redraws, resize, copy to clipboard, capture rendered PNGs, inspect
+/// paint stats, or close/hide the window.
 #[derive(Debug, Clone, Copy)]
 pub struct HostHandle {
     hwnd: HWND,
@@ -272,6 +392,26 @@ impl HostHandle {
         clipboard_read_text(self.hwnd)
     }
 
+    /// Return a clone of the most recently painted [`Canvas`] snapshot for this window.
+    pub fn last_canvas(&self) -> Option<Canvas> {
+        let tel = lookup_window_telemetry(self.hwnd)?;
+        tel.last_canvas.lock().ok()?.clone()
+    }
+
+    /// Encode the most recently painted [`Canvas`] snapshot as PNG bytes.
+    pub fn capture_rendered_png(&self) -> Option<Vec<u8>> {
+        let tel = lookup_window_telemetry(self.hwnd)?;
+        let guard = tel.last_canvas.lock().ok()?;
+        guard.as_ref().map(Canvas::encode_png)
+    }
+
+    /// Snapshot of paint count and paint latency percentiles (`p50`, `p95`, `max` in us).
+    pub fn paint_stats(&self) -> WindowPaintSnapshot {
+        lookup_window_telemetry(self.hwnd)
+            .and_then(|tel| tel.paint_tracker.lock().ok().map(|t| t.paint_snapshot()))
+            .unwrap_or_default()
+    }
+
     pub fn close(&self) {
         // SAFETY: destroys window on the owning thread.
         unsafe {
@@ -280,7 +420,7 @@ impl HostHandle {
     }
 }
 
-/// Direct2D hardware presenter with automatic fallback to GDI `StretchDIBits`.
+/// Direct2D hardware presenter with true HiDPI alignment and automatic fallback to GDI `StretchDIBits`.
 struct D2dPresenter {
     factory: Option<ID2D1Factory>,
     target: Option<ID2D1HwndRenderTarget>,
@@ -293,16 +433,23 @@ impl D2dPresenter {
         Self { factory, target: None }
     }
 
-    fn present(&mut self, hwnd: HWND, canvas: &Canvas) -> bool {
+    fn present(
+        &mut self,
+        hwnd: HWND,
+        canvas: &Canvas,
+        client_w_px: u32,
+        client_h_px: u32,
+        window_dpi_scale: f32,
+    ) -> bool {
         let Some(factory) = &self.factory else {
             return false;
         };
-        let w = canvas.width();
-        let h = canvas.height();
-        if w == 0 || h == 0 {
+        let src_w = canvas.width();
+        let src_h = canvas.height();
+        if src_w == 0 || src_h == 0 {
             return false;
         }
-        let dpi = 96.0 * canvas.scale();
+        let pres = compute_hidpi_presentation(src_w, src_h, client_w_px, client_h_px, window_dpi_scale);
         let target = match &self.target {
             Some(t) => t,
             None => {
@@ -311,13 +458,16 @@ impl D2dPresenter {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
                         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
-                    dpiX: dpi,
-                    dpiY: dpi,
+                    dpiX: pres.target_dpi,
+                    dpiY: pres.target_dpi,
                     ..Default::default()
                 };
                 let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                     hwnd,
-                    pixelSize: D2D_SIZE_U { width: w, height: h },
+                    pixelSize: D2D_SIZE_U {
+                        width: pres.target_width_px,
+                        height: pres.target_height_px,
+                    },
                     presentOptions: D2D1_PRESENT_OPTIONS_NONE,
                 };
                 // SAFETY: hwnd is a valid window owned by this thread.
@@ -328,30 +478,37 @@ impl D2dPresenter {
             }
         };
 
-        // SAFETY: target matches hwnd; keep pixel size and DPI synced across monitor moves.
+        // SAFETY: target matches hwnd; keep pixel size and DPI synced with physical client bounds.
         unsafe {
             let cur = target.GetPixelSize();
-            if cur.width != w || cur.height != h {
-                let size = D2D_SIZE_U { width: w, height: h };
+            if cur.width != pres.target_width_px || cur.height != pres.target_height_px {
+                let size = D2D_SIZE_U {
+                    width: pres.target_width_px,
+                    height: pres.target_height_px,
+                };
                 if target.Resize(&size).is_err() {
                     self.target = None;
                     return false;
                 }
             }
-            target.SetDpi(dpi, dpi);
+            target.SetDpi(pres.target_dpi, pres.target_dpi);
             let bgra = canvas.to_bgra_premultiplied();
+            let bmp_dpi = 96.0 * canvas.scale();
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                dpiX: dpi,
-                dpiY: dpi,
+                dpiX: bmp_dpi,
+                dpiY: bmp_dpi,
             };
             let bitmap = match target.CreateBitmap(
-                D2D_SIZE_U { width: w, height: h },
+                D2D_SIZE_U {
+                    width: src_w,
+                    height: src_h,
+                },
                 Some(bgra.as_ptr() as *const c_void),
-                w * 4,
+                src_w * 4,
                 &props,
             ) {
                 Ok(b) => b,
@@ -360,11 +517,16 @@ impl D2dPresenter {
             let dest = D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
-                right: w as f32 / canvas.scale(),
-                bottom: h as f32 / canvas.scale(),
+                right: pres.dest_width_dip,
+                bottom: pres.dest_height_dip,
+            };
+            let interp = if pres.needs_scaling {
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+            } else {
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
             };
             target.BeginDraw();
-            target.DrawBitmap(&bitmap, Some(&dest), 1.0, Default::default(), None);
+            target.DrawBitmap(&bitmap, Some(&dest), 1.0, interp, None);
             if target.EndDraw(None, None).is_err() {
                 self.target = None;
                 return false;
@@ -375,13 +537,36 @@ impl D2dPresenter {
 }
 
 struct WindowBox {
+    hwnd_key: isize,
     kind: WindowKind,
     rounded: bool,
     theme: ThemeMode,
     dpi_scale: f32,
     high_surrogate: Option<u16>,
+    icon_small: Option<HICON>,
+    icon_big: Option<HICON>,
+    telemetry: Arc<WindowTelemetry>,
     d2d: D2dPresenter,
     handler: Box<dyn HostHandler>,
+}
+
+impl Drop for WindowBox {
+    fn drop(&mut self) {
+        unregister_window_telemetry(self.hwnd_key);
+        // SAFETY: destroy our owned Canopy window HICON handles once during WM_NCDESTROY.
+        unsafe {
+            if let Some(icon) = self.icon_small.take()
+                && !icon.is_invalid()
+            {
+                let _ = DestroyIcon(icon);
+            }
+            if let Some(icon) = self.icon_big.take()
+                && !icon.is_invalid()
+            {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
 }
 
 /// Owned native Win32 window hosting a [`HostHandler`] implementation.
@@ -413,12 +598,17 @@ impl WindowHost {
         let (outer_w, outer_h) = adjust_outer_size(config.width_dip, config.height_dip, style, ex_style, init_dpi);
         let (x, y) = config.initial_pos.unwrap_or((100, 100));
 
+        let telemetry = Arc::new(WindowTelemetry::new());
         let state = Box::new(WindowBox {
+            hwnd_key: 0,
             kind: config.kind,
             rounded: config.rounded_corners,
             theme,
             dpi_scale: 1.0,
             high_surrogate: None,
+            icon_small: None,
+            icon_big: None,
+            telemetry: Arc::clone(&telemetry),
             d2d: D2dPresenter::new(),
             handler,
         });
@@ -454,6 +644,45 @@ impl WindowHost {
             }
         };
 
+        register_window_telemetry(hwnd, telemetry);
+        // SAFETY: valid HWND with live WindowBox installed during WM_NCCREATE.
+        unsafe {
+            let ptr = GetWindowLongPtrW_checked(hwnd);
+            if !ptr.is_null() {
+                (*ptr).hwnd_key = hwnd.0 as isize;
+            }
+        }
+
+        // Attach dynamically built Canopy Drop HICONs (16px small + 32px big) on Utility windows.
+        if matches!(config.kind, WindowKind::Utility { .. }) {
+            let icon_small = build_canopy_window_hicon(16).ok();
+            let icon_big = build_canopy_window_hicon(32).ok();
+            // SAFETY: attaches owned HICONs to our own Utility HWND; freed in WindowBox::drop on WM_NCDESTROY.
+            unsafe {
+                let ptr = GetWindowLongPtrW_checked(hwnd);
+                if !ptr.is_null() {
+                    (*ptr).icon_small = icon_small;
+                    (*ptr).icon_big = icon_big;
+                }
+                if let Some(ic) = icon_small {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_SMALL as usize)),
+                        Some(LPARAM(ic.0 as isize)),
+                    );
+                }
+                if let Some(ic) = icon_big {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_BIG as usize)),
+                        Some(LPARAM(ic.0 as isize)),
+                    );
+                }
+            }
+        }
+
         // Sync actual monitor DPI now that we have an HWND.
         // SAFETY: valid HWND.
         let actual_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -478,6 +707,14 @@ impl WindowHost {
 
     pub fn handle(&self) -> HostHandle {
         HostHandle { hwnd: self.hwnd }
+    }
+
+    pub fn capture_rendered_png(&self) -> Option<Vec<u8>> {
+        self.handle().capture_rendered_png()
+    }
+
+    pub fn paint_stats(&self) -> WindowPaintSnapshot {
+        self.handle().paint_stats()
     }
 
     /// Run a standard Win32 message loop until `WM_QUIT` (or error).
@@ -712,8 +949,12 @@ pub fn clipboard_write_text(hwnd: HWND, text: &str) -> Result<(), String> {
     }
 }
 
-/// Blit an RGBA8 [`Canvas`] onto a Win32 `HDC` via top-down 32bpp `StretchDIBits`.
+/// Blit an RGBA8 [`Canvas`] onto a Win32 `HDC` via top-down 32bpp `StretchDIBits`,
+/// enabling `HALFTONE` filtering whenever HiDPI scaling is active.
 pub fn blit_canvas_gdi(hdc: HDC, canvas: &Canvas, dest_w: i32, dest_h: i32) {
+    if dest_w <= 0 || dest_h <= 0 || canvas.width() == 0 || canvas.height() == 0 {
+        return;
+    }
     let bgra = canvas.to_bgra_premultiplied();
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -729,6 +970,10 @@ pub fn blit_canvas_gdi(hdc: HDC, canvas: &Canvas, dest_w: i32, dest_h: i32) {
     };
     // SAFETY: `bgra` length equals `width * height * 4` bytes matching `bmi`.
     unsafe {
+        if canvas.width() as i32 != dest_w || canvas.height() as i32 != dest_h {
+            let _ = SetStretchBltMode(hdc, HALFTONE);
+            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+        }
         StretchDIBits(
             hdc,
             0,
@@ -841,17 +1086,57 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
+            let t0 = Instant::now();
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: balanced BeginPaint / EndPaint.
             unsafe {
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
+                let client_w = (rc.right - rc.left).max(0);
+                let client_h = (rc.bottom - rc.top).max(0);
                 let canvas = state.handler.render(state.theme, state.dpi_scale);
-                if !state.d2d.present(hwnd, &canvas) {
-                    blit_canvas_gdi(hdc, &canvas, rc.right - rc.left, rc.bottom - rc.top);
+                if let Ok(mut slot) = state.telemetry.last_canvas.lock() {
+                    *slot = Some(canvas.clone());
+                }
+                if !state
+                    .d2d
+                    .present(hwnd, &canvas, client_w as u32, client_h as u32, state.dpi_scale)
+                {
+                    blit_canvas_gdi(hdc, &canvas, client_w, client_h);
                 }
                 let _ = EndPaint(hwnd, &ps);
+            }
+            let dur_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            if let Ok(mut tracker) = state.telemetry.paint_tracker.lock() {
+                tracker.record_rendered(dur_us);
+            }
+            LRESULT(0)
+        }
+        WM_PRINTCLIENT => {
+            let target_hdc = HDC(wparam.0 as *mut c_void);
+            if !target_hdc.is_invalid() {
+                let mut rc = RECT::default();
+                // SAFETY: queries client area of this live HWND for PrintWindow rendering.
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                let client_w = (rc.right - rc.left).max(1);
+                let client_h = (rc.bottom - rc.top).max(1);
+                let canvas = state
+                    .telemetry
+                    .last_canvas
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| {
+                        let rendered = state.handler.render(state.theme, state.dpi_scale);
+                        if let Ok(mut slot) = state.telemetry.last_canvas.lock() {
+                            *slot = Some(rendered.clone());
+                        }
+                        rendered
+                    });
+                blit_canvas_gdi(target_hdc, &canvas, client_w, client_h);
             }
             LRESULT(0)
         }
