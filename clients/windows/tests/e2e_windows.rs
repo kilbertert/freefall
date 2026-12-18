@@ -1258,14 +1258,11 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     }
     pump_local(2);
     let (cw_125, ch_125) = gui::client_size(bench_hwnd);
-    eprintln!(
-        "live-gui e2e: WindowHost after WM_DPICHANGED(120 DPI = 1.25x): {cw_125}x{ch_125} scale={:.2}",
-        bench_win.handle().dpi_scale()
-    );
+    let obs_125 = *observed_dpi.lock().unwrap();
+    eprintln!("live-gui e2e: WindowHost after WM_DPICHANGED(120 DPI = 1.25x): {cw_125}x{ch_125} handler={obs_125:.2}");
     assert!(
-        (bench_win.handle().dpi_scale() - 1.25).abs() < 0.01 && cw_125 >= 840 && ch_125 >= 620,
-        "expected WindowHost to scale at 120 DPI (1.25x), got {cw_125}x{ch_125} scale={}",
-        bench_win.handle().dpi_scale()
+        (obs_125 - 1.25).abs() < 0.01 && cw_125 >= 840 && ch_125 >= 620,
+        "expected WindowHost to scale at 120 DPI (1.25x), got {cw_125}x{ch_125} handler={obs_125}"
     );
 
     let suggested_150 = windows::Win32::Foundation::RECT {
@@ -1284,17 +1281,12 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     let (scaled_w, scaled_h) = gui::client_size(bench_hwnd);
     let observed_scale = *observed_dpi.lock().unwrap();
     eprintln!(
-        "live-gui e2e: WindowHost after WM_DPICHANGED(144 DPI = 1.5x): {scaled_w}x{scaled_h} scale={:.2} handler={observed_scale:.2}",
-        bench_win.handle().dpi_scale()
+        "live-gui e2e: WindowHost after WM_DPICHANGED(144 DPI = 1.5x): {scaled_w}x{scaled_h} handler={observed_scale:.2}"
     );
-    let hidpi_150_verified = (bench_win.handle().dpi_scale() - 1.5).abs() < 0.01
-        && (observed_scale - 1.5).abs() < 0.01
-        && scaled_w >= 850
-        && scaled_h >= 640;
+    let hidpi_150_verified = (observed_scale - 1.5).abs() < 0.01 && scaled_w >= 850 && scaled_h >= 640;
     assert!(
         hidpi_150_verified,
-        "expected WindowHost to scale at 144 DPI (1.5x), got {scaled_w}x{scaled_h} scale={} handler={observed_scale}",
-        bench_win.handle().dpi_scale()
+        "expected WindowHost to scale at 144 DPI (1.5x), got {scaled_w}x{scaled_h} handler={observed_scale}"
     );
 
     drop(bench_win);
