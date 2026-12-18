@@ -345,6 +345,44 @@ impl HostHandle {
         self.hwnd
     }
 
+    /// Current monitor DPI scale factor for this window (`1.0` at 96 DPI, `1.25` at 120 DPI, etc.).
+    pub fn dpi_scale(&self) -> f32 {
+        // SAFETY: queries Win32 per-window DPI for a valid HWND on this thread.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        if dpi == 0 {
+            1.0
+        } else {
+            (dpi as f32 / 96.0).clamp(1.0, 4.0)
+        }
+    }
+
+    /// Current physical client `(width, height)` in pixels.
+    pub fn client_size_px(&self) -> (i32, i32) {
+        let mut rc = RECT::default();
+        // SAFETY: queries Win32 client rect for a valid HWND.
+        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_ok() {
+            ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Resize the window in physical pixels while preserving its current origin and z-order.
+    pub fn set_size_px(&self, width_px: i32, height_px: i32) {
+        // SAFETY: valid window handle.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                width_px,
+                height_px,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn request_repaint(&self) {
         // SAFETY: valid window handle belonging to the current UI thread.
         unsafe {

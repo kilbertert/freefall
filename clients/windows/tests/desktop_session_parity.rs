@@ -990,6 +990,38 @@ fn auto_start_managed_brain_with_options_and_clean_teardown() {
         eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
         return;
     };
+
+    // On Windows, verify Rust's `create_private_dir` produces a directory that
+    // Python `_win32.ensure_private_dir` accepts, and tighten any pre-existing
+    // `~/.freefall` left over from earlier un-isolated runs on the runner.
+    #[cfg(windows)]
+    {
+        use freefall_windows::state::json;
+        let probe_dir = std::env::temp_dir().join(format!("freefall-acl-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        json::create_private_dir(&probe_dir).expect("create_private_dir must succeed on Windows");
+        let check = Command::new(&python)
+            .args([
+                "-I",
+                "-c",
+                "import pathlib, sys; from freefall import _win32; _win32.ensure_private_dir(pathlib.Path(sys.argv[1]), tighten_readonly=True)",
+            ])
+            .arg(&probe_dir)
+            .output()
+            .expect("spawn python for _win32.ensure_private_dir check");
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        assert!(
+            check.status.success(),
+            "Rust create_private_dir must satisfy Python _win32.ensure_private_dir: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+
+        let user_ff = json::default_user_freefall_dir();
+        if user_ff.is_dir() {
+            json::tighten_windows_private_dir(&user_ff).expect("tighten_windows_private_dir on existing ~/.freefall");
+        }
+    }
+
     let free_addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let url = format!("ws://{free_addr}/v1/session");
 

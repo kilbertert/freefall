@@ -167,10 +167,76 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(dir)?;
+        set_windows_private_dacl(dir)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         std::fs::create_dir_all(dir)
     }
+}
+
+#[cfg(windows)]
+fn set_windows_private_dacl(dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sys_root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys32 = sys_root.join("System32");
+    let whoami = sys32.join("whoami.exe");
+    let icacls = sys32.join("icacls.exe");
+
+    let out = Command::new(&whoami)
+        .args(["/user", "/fo", "csv", "/nh"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "whoami /user exited with {}",
+            out.status
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let sid = stdout
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            let last_col = trimmed.rsplit(',').next()?.trim().trim_matches('"');
+            last_col.starts_with("S-1-").then(|| last_col.to_string())
+        })
+        .ok_or_else(|| std::io::Error::other("could not parse current user SID from whoami"))?;
+
+    let user_grant = format!("*{sid}:(OI)(CI)F");
+    let status = Command::new(&icacls)
+        .arg(dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            &user_grant,
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "icacls failed on {} with {}",
+            dir.display(),
+            status
+        )));
+    }
+    Ok(())
 }
 
 /// The question on stderr, the answer from stdin; None when stdin is not a

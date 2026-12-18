@@ -1856,7 +1856,13 @@ def exit_with_app(stdin=None) -> None:
     import signal
     import threading
 
-    stream = stdin or sys.stdin.buffer
+    # Read from the unbuffered raw stream when watching sys.stdin so the daemon
+    # thread never holds _io.BufferedReader's lock during Windows CPython shutdown.
+    if stdin is not None:
+        stream = stdin
+    else:
+        buf = sys.stdin.buffer
+        stream = getattr(buf, "raw", buf)
 
     def watch():
         try:

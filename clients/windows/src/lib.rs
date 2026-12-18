@@ -71,6 +71,8 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
+    #[cfg(windows)]
+    win::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = subcommands::try_run(&args) {
         return code;

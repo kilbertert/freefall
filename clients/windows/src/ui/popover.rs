@@ -1184,11 +1184,11 @@ impl PopoverView {
                     };
                     draw_step_glyph(&mut canvas, x, ay + 5.0, glyph, p.surface, &p);
 
-                    let age_w = 34.0;
+                    let age_w = Canvas::measure_text(&task.age_label, TypeScale::CAPTION).max(34.0);
                     canvas.draw_text_right(x + w, ay, 26.0, &task.age_label, TypeScale::CAPTION, p.ink3);
                     let dur = format_duration(task.duration_s);
                     let dur_w = Canvas::measure_text(&dur, TypeScale::MONO);
-                    let dur_right = x + w - age_w - 6.0;
+                    let dur_right = x + w - age_w - 8.0;
                     canvas.draw_text_right(dur_right, ay, 26.0, &dur, TypeScale::MONO, p.ink3);
 
                     let title_budget = (dur_right - dur_w - 8.0 - (x + 24.0)).max(40.0);

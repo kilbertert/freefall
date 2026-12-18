@@ -2582,24 +2582,8 @@ mod desktop {
                 .copied()
                 .unwrap_or((Rect::new(0.0, 0.0, 1920.0, 1080.0), Rect::new(0.0, 0.0, 1920.0, 1040.0)));
 
-            let max_h = CommandBox::max_height(work_area);
-            let natural_h = {
-                let mut s = self.shared.borrow_mut();
-                s.sync_projections();
-                s.popover.maximum_height = Some(max_h);
-                let (_, layout) = PopoverView::render(&s.popover, ThemeMode::Light, 1.0, None);
-                layout.height.min(max_h)
-            };
-            let frame = CommandBox::anchored_frame(
-                Size::new(CommandBox::WIDTH, natural_h),
-                anchor,
-                mon_bounds,
-                work_area,
-                CommandBox::GAP,
-            );
-
             if self.popover_win.is_none() {
-                let mut cfg = WindowConfig::popover(frame.h, Some((frame.x as i32, frame.y as i32)));
+                let mut cfg = WindowConfig::popover(480.0, None);
                 cfg.exclude_from_capture = !self.shared.borrow().app.settings.let_model_see_freefall;
                 let handler = PopoverHandler::new(Rc::clone(&self.shared), self.bus.clone());
                 if let Ok(win) = WindowHost::create(cfg, Box::new(handler)) {
@@ -2608,6 +2592,26 @@ mod desktop {
             }
 
             if let Some(win) = &self.popover_win {
+                let dpi_scale = win.handle().dpi_scale();
+                let work_area_dip = Rect::new(
+                    work_area.x / dpi_scale,
+                    work_area.y / dpi_scale,
+                    work_area.w / dpi_scale,
+                    work_area.h / dpi_scale,
+                );
+                let max_h_dip = CommandBox::max_height(work_area_dip);
+                let natural_h_dip = {
+                    let mut s = self.shared.borrow_mut();
+                    s.sync_projections();
+                    s.popover.maximum_height = Some(max_h_dip);
+                    let (_, layout) = PopoverView::render(&s.popover, ThemeMode::Light, 1.0, None);
+                    layout.height.min(max_h_dip)
+                };
+                let phys_w = (CommandBox::WIDTH * dpi_scale).round();
+                let phys_h = (natural_h_dip * dpi_scale).round();
+                let gap_px = (CommandBox::GAP * dpi_scale).round();
+                let frame =
+                    CommandBox::anchored_frame(Size::new(phys_w, phys_h), anchor, mon_bounds, work_area, gap_px);
                 win.handle().set_bounds(
                     frame.x.round() as i32,
                     frame.y.round() as i32,
@@ -2660,6 +2664,22 @@ mod desktop {
         }
 
         fn repaint_open_windows(&self) {
+            if self.shared.borrow().popover_visible {
+                if let Some(win) = &self.popover_win {
+                    let dpi_scale = win.handle().dpi_scale();
+                    let target_h_dip = {
+                        let s = self.shared.borrow();
+                        let (_, layout) = PopoverView::render(&s.popover, ThemeMode::Light, 1.0, None);
+                        layout.height
+                    };
+                    let want_w = (CommandBox::WIDTH * dpi_scale).round() as i32;
+                    let want_h = (target_h_dip * dpi_scale).round() as i32;
+                    let (cur_w, cur_h) = win.handle().client_size_px();
+                    if (cur_w - want_w).abs() > 2 || (cur_h - want_h).abs() > 2 {
+                        win.handle().set_size_px(want_w, want_h);
+                    }
+                }
+            }
             for host in [
                 self.popover_win.as_ref(),
                 self.onboarding_win.as_ref(),

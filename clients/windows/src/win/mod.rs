@@ -24,13 +24,21 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 
 use crate::winlist;
 
+/// Opt the process into Per-Monitor-V2 DPI awareness (every coordinate is a
+/// physical pixel). Idempotent and safe when a manifest already enabled it.
+pub fn enable_dpi_awareness() {
+    // SAFETY: process-wide Win32 DPI awareness opt-in before window/display queries.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 /// Once per process, on the thread that runs the session: per-monitor DPI
 /// awareness (every coordinate is a physical pixel) and a COM apartment.
 pub fn init() -> Result<(), String> {
-    // SAFETY: process-wide settings, called before any window or COM object.
+    enable_dpi_awareness();
+    // SAFETY: process-wide COM apartment init on the session thread.
     unsafe {
-        // Fails when already set (by a manifest): fine either way.
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         if hr.is_err() {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
