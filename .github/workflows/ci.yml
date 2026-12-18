@@ -130,11 +130,16 @@ jobs:
         # process is not supported yet.
         run: |
           e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          e2e_rel() { rustup run "$RUST_TOOLCHAIN" cargo test --release --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
           tests=$(e2e --list --format terse | sed -n 's/: test$//p')
           [ -n "$tests" ] || { echo "no e2e tests listed"; exit 1; }
           for t in $tests; do
             echo "== $t"
-            e2e --exact "$t" --test-threads=1 --nocapture
+            if [ "$t" = "live_freefall_exe_gui_workflow_and_60fps_smoothness" ]; then
+              e2e_rel --exact "$t" --test-threads=1 --nocapture
+            else
+              e2e --exact "$t" --test-threads=1 --nocapture
+            fi
           done
       - name: Upload live Windows GUI E2E proof
         if: runner.os == 'Windows'

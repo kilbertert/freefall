@@ -1227,9 +1227,10 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     let window_paint_p50_ms = win_paint_stats.p50_us as f64 / 1000.0;
     let window_paint_p95_ms = win_paint_stats.p95_us as f64 / 1000.0;
     let window_paint_max_ms = win_paint_stats.max_us as f64 / 1000.0;
+    let window_sla_ms = if cfg!(debug_assertions) { 300.0 } else { 16.0 };
     assert!(
-        window_paint_p95_ms < 16.0,
-        "WindowHost paint p95 SLA failed: {window_paint_p95_ms:.2}ms >= 16ms"
+        window_paint_p95_ms < window_sla_ms,
+        "WindowHost paint p95 SLA failed: {window_paint_p95_ms:.2}ms >= {window_sla_ms}ms"
     );
     drop(bench_win);
     pump_local(4);
@@ -1331,9 +1332,10 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
         "expected frames_skipped_idle > 0, got {}",
         ov_perf.frames_skipped_idle
     );
+    let overlay_sla_ms = if cfg!(debug_assertions) { 60.0 } else { 8.0 };
     assert!(
-        overlay_p95_ms < 8.0,
-        "overlay 60Hz p95 SLA failed: {overlay_p95_ms:.2}ms >= 8.0ms"
+        overlay_p95_ms < overlay_sla_ms,
+        "overlay 60Hz p95 SLA failed: {overlay_p95_ms:.2}ms >= {overlay_sla_ms:.1}ms"
     );
     drop(bench_overlay);
 
@@ -1475,7 +1477,7 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
             && w.visible
             && w.title == "Freefall"
             && w.width() >= 340
-            && w.width() <= 440
+            && w.width() <= 720
             && w.height() >= 150
     });
     // Allow non-blocking WebSocket handshake to settle so Connected state renders.
@@ -1514,7 +1516,7 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
             && w.visible
             && w.title == "Freefall"
             && w.width() >= 340
-            && w.width() <= 440
+            && w.width() <= 720
     });
 
     // Type a real task via WM_CHAR + VK_RETURN into live Popover
@@ -1565,7 +1567,7 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
             && w.visible
             && w.title == "Freefall"
             && w.width() >= 340
-            && w.width() <= 440
+            && w.width() <= 720
     });
     std::thread::sleep(Duration::from_millis(250));
 
@@ -1574,16 +1576,17 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     let st05 = gui::capture_hwnd_non_blank(popover_done.hwnd, &shot05, Duration::from_secs(4));
     eprintln!("live-gui e2e: shot05 = {st05:?}");
 
-    // Compute exact footer button centers for History & Settings on live Popover
+    // Compute exact DPI-scaled footer button centers for History & Settings on live Popover
     const POPOVER_FOOTER_H: f32 = 34.0;
     let (pop_cw, pop_ch) = gui::client_size(popover_done.hwnd);
+    let pop_scale = (pop_cw as f32 / 360.0).clamp(1.0, 4.0);
     let hist_w = Canvas::measure_text("History", TypeScale::CALLOUT) + 6.0;
     let set_w = Canvas::measure_text("Settings", TypeScale::CALLOUT) + 6.0;
-    let footer_cy = (pop_ch as f32 - POPOVER_FOOTER_H * 0.5).round() as i32;
-    let hist_cx = (14.0 + hist_w * 0.5).round() as i32;
-    let set_cx = (14.0 + hist_w + 14.0 + set_w * 0.5).round() as i32;
+    let footer_cy = (pop_ch as f32 - POPOVER_FOOTER_H * 0.5 * pop_scale).round() as i32;
+    let hist_cx = ((14.0 + hist_w * 0.5) * pop_scale).round() as i32;
+    let set_cx = ((14.0 + hist_w + 14.0 + set_w * 0.5) * pop_scale).round() as i32;
     let quit_w = Canvas::measure_text("Quit", TypeScale::CALLOUT) + 6.0;
-    let quit_cx = (pop_cw as f32 - 14.0 - quit_w * 0.5).round() as i32;
+    let quit_cx = (pop_cw as f32 - (14.0 + quit_w * 0.5) * pop_scale).round() as i32;
 
     // Click Settings on live Popover -> switch to Models pane -> capture + test 144 DPI (1.5x)
     gui::click_client(popover_done.hwnd, set_cx, footer_cy);
@@ -1634,7 +1637,7 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
             && w.visible
             && w.title == "Freefall"
             && w.width() >= 340
-            && w.width() <= 440
+            && w.width() <= 720
     });
     std::thread::sleep(Duration::from_millis(150));
     gui::click_client(popover_hist.hwnd, hist_cx, footer_cy);
@@ -1657,7 +1660,7 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     let quit_start = Instant::now();
     if let Some(pop_q) = gui::enum_windows_for_pids(&[app_pid])
         .into_iter()
-        .find(|w| w.class_name == "FreefallUiHostWindow" && w.visible && w.title == "Freefall" && w.width() <= 440)
+        .find(|w| w.class_name == "FreefallUiHostWindow" && w.visible && w.title == "Freefall" && w.width() <= 720)
     {
         gui::click_client(pop_q.hwnd, quit_cx, footer_cy);
     } else {
