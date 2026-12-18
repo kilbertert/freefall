@@ -166,6 +166,48 @@ pub fn key_lparam(msg: u32, scan: u32, extended: bool) -> isize {
     l as i32 as isize
 }
 
+/// True when a Win32/WinForms class name identifies a native Edit or RichEdit control.
+pub fn is_edit_class(class: &str) -> bool {
+    let low = class.to_ascii_lowercase();
+    low == "edit" || low.contains("richedit") || low.contains(".edit.")
+}
+
+/// True when a Win32/WinForms class name identifies a native Button control.
+pub fn is_button_class(class: &str) -> bool {
+    let low = class.to_ascii_lowercase();
+    low == "button" || low.contains(".button.")
+}
+
+/// First pointer coordinate in `events` (e.g. the leading `MouseMove` of a click or scroll).
+pub fn first_pointer_point(events: &[PlannedEvent]) -> Option<(f64, f64)> {
+    events.iter().find_map(|e| match *e {
+        PlannedEvent::MouseMove { x, y } => Some((x, y)),
+        _ => None,
+    })
+}
+
+/// If `events` is a single plain left-click (`[MouseMove, MouseDown(Left), MouseUp(Left)]`),
+/// returns its target coordinates `(x, y)`.
+pub fn single_left_click_point(events: &[PlannedEvent]) -> Option<(f64, f64)> {
+    match events {
+        [
+            PlannedEvent::MouseMove { x, y },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ] => Some((*x, *y)),
+        _ => None,
+    }
+}
+
+/// If `events` is a single plain Unicode typing batch (`[PlannedEvent::Unicode { text }]`)
+/// with non-empty text, returns that text slice.
+pub fn single_unicode_type(events: &[PlannedEvent]) -> Option<&str> {
+    match events {
+        [PlannedEvent::Unicode { text }] if !text.is_empty() => Some(text.as_str()),
+        _ => None,
+    }
+}
+
 /// lParam with a point: x in the low word, y in the high word, both signed.
 pub fn point_lparam(x: i32, y: i32) -> isize {
     (((y as u16 as u32) << 16) | (x as u16 as u32)) as i32 as isize
@@ -1039,5 +1081,41 @@ mod tests {
         // Bare MouseUp (release mouse) without move is never blocked.
         let bare_up = [PlannedEvent::MouseUp { button: Button::Left }];
         assert!(off_target(&bare_up, &stack, (0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn recognizes_win32_and_winforms_edit_and_button_classes() {
+        assert!(is_edit_class("Edit"));
+        assert!(is_edit_class("RICHEDIT50W"));
+        assert!(is_edit_class("WindowsForms10.EDIT.app.0.141b42a_r8_ad1"));
+        assert!(!is_edit_class("WindowsForms10.Window.8.app.0.141b42a_r8_ad1"));
+
+        assert!(is_button_class("Button"));
+        assert!(is_button_class("WindowsForms10.BUTTON.app.0.141b42a_r8_ad1"));
+        assert!(!is_button_class("Static"));
+    }
+
+    #[test]
+    fn extracts_single_left_click_and_unicode_type() {
+        let click = [
+            PlannedEvent::MouseMove { x: 100.0, y: 200.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert_eq!(single_left_click_point(&click), Some((100.0, 200.0)));
+        assert_eq!(first_pointer_point(&click), Some((100.0, 200.0)));
+
+        let right_click = [
+            PlannedEvent::MouseMove { x: 100.0, y: 200.0 },
+            PlannedEvent::MouseDown { button: Button::Right },
+            PlannedEvent::MouseUp { button: Button::Right },
+        ];
+        assert_eq!(single_left_click_point(&right_click), None);
+
+        let typing = [PlannedEvent::Unicode {
+            text: "Approved on rl-1".into(),
+        }];
+        assert_eq!(single_unicode_type(&typing), Some("Approved on rl-1"));
+        assert_eq!(first_pointer_point(&typing), None);
     }
 }

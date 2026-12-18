@@ -1158,10 +1158,14 @@ mod desktop_model {
     /// and scroll come from `prev`).
     pub fn settings_state(app: &AppState, prev: &SettingsState) -> SettingsState {
         let s = &app.settings;
-        let key_account = freefall_windows::state::models::provider_named(&s.provider)
-            .key_account
-            .unwrap_or("")
-            .to_string();
+        let key_account = if !prev.key_account.is_empty() && prev.provider == s.provider {
+            prev.key_account.clone()
+        } else {
+            freefall_windows::state::models::provider_named(&s.provider)
+                .key_account
+                .unwrap_or("")
+                .to_string()
+        };
         let saved_key_accounts: std::collections::BTreeSet<String> = app
             .creds
             .accounts()
@@ -1186,6 +1190,7 @@ mod desktop_model {
             },
             brain_note: app.brain_note.clone(),
             voice_local: s.voice_local,
+            live_provider: s.live_provider.clone(),
             stt_language: if prev.focused_field == Some(settings::SettingsTextField::SttLanguage) {
                 prev.stt_language.clone()
             } else {
@@ -1211,6 +1216,10 @@ mod desktop_model {
             confirm_risky: s.confirm_risky,
             countdown_s: s.countdown,
             drive_consent: s.drive_consent,
+            capture_mode: match s.capture_mode {
+                st::CaptureMode::Screen => settings::CaptureMode::Screen,
+                st::CaptureMode::App => settings::CaptureMode::App,
+            },
             private_app: s.private_app.clone(),
             let_model_see_freefall: s.let_model_see_freefall,
             memory_enabled: s.companion.memory_enabled,
@@ -1238,6 +1247,9 @@ mod desktop_model {
                 s.brain_url = view.brain_url.trim().to_string();
             }
             s.voice_local = view.voice_local;
+            if !view.live_provider.trim().is_empty() {
+                s.live_provider = view.live_provider.clone();
+            }
             s.voice_language = view.stt_language.clone();
             s.speech_model = view.speech_model.clone();
             s.voice_on = view.voice_on;
@@ -1253,6 +1265,11 @@ mod desktop_model {
             s.companion.open = view.open_shortcut.map(from_settings_shortcut);
             s.companion.stop = view.stop_shortcut.map(from_settings_shortcut);
             s.confirm_risky = view.confirm_risky;
+            s.capture_mode = match view.capture_mode {
+                settings::CaptureMode::Screen => st::CaptureMode::Screen,
+                settings::CaptureMode::App => st::CaptureMode::App,
+            };
+            s.private_app = view.private_app.clone();
             s.let_model_see_freefall = view.let_model_see_freefall;
             s.companion.memory_enabled = view.memory_enabled;
         }
@@ -3449,6 +3466,19 @@ mod desktop {
                             s.app.set_capture_mode(cap, app_name);
                             host.request_repaint();
                         }
+                    }
+                }
+                HostEvent::ReturnPressed => {
+                    let accepted = {
+                        let mut s = self.shared.borrow_mut();
+                        if s.disclosure.can_accept() {
+                            s.disclosure.apply(&DisclosureAction::Accept)
+                        } else {
+                            false
+                        }
+                    };
+                    if accepted {
+                        self.bus.push(UiCommand::DisclosureAccepted);
                     }
                 }
                 HostEvent::Escape | HostEvent::CloseRequested => {

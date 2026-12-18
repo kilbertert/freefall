@@ -878,7 +878,11 @@ impl<T: Transport> Client<T> {
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
-            return Ok(json!({ "via": "noop" }));
+            let via = match &line {
+                Line::NoInput { verb } if lines::is_draw_verb(verb) => "overlay",
+                _ => "noop",
+            };
+            return Ok(json!({ "via": via }));
         }
         let target = self.binding();
         if self.cfg.mode == Mode::Guide && matches!(line, Line::Open { .. } | Line::Copy { .. }) {
