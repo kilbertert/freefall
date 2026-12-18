@@ -25,8 +25,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -462,13 +462,18 @@ impl HostHandle {
 struct D2dPresenter {
     factory: Option<ID2D1Factory>,
     target: Option<ID2D1HwndRenderTarget>,
+    bitmap: Option<(ID2D1Bitmap, u32, u32, u32)>,
 }
 
 impl D2dPresenter {
     fn new() -> Self {
         // SAFETY: D2D1CreateFactory initializes a single-threaded factory on the UI thread.
         let factory = unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok() };
-        Self { factory, target: None }
+        Self {
+            factory,
+            target: None,
+            bitmap: None,
+        }
     }
 
     fn present(
@@ -488,32 +493,35 @@ impl D2dPresenter {
             return false;
         }
         let pres = compute_hidpi_presentation(src_w, src_h, client_w_px, client_h_px, window_dpi_scale);
-        let target = match &self.target {
-            Some(t) => t,
-            None => {
-                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: pres.target_dpi,
-                    dpiY: pres.target_dpi,
-                    ..Default::default()
-                };
-                let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                    hwnd,
-                    pixelSize: D2D_SIZE_U {
-                        width: pres.target_width_px,
-                        height: pres.target_height_px,
-                    },
-                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                };
-                // SAFETY: hwnd is a valid window owned by this thread.
-                match unsafe { factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) } {
-                    Ok(t) => self.target.insert(t),
-                    Err(_) => return false,
-                }
+        if self.target.is_none() {
+            self.bitmap = None;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: pres.target_dpi,
+                dpiY: pres.target_dpi,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: pres.target_width_px,
+                    height: pres.target_height_px,
+                },
+                // Present immediately so WM_PAINT never blocks the UI thread on
+                // monitor/virtual-display VSync (DWM still composites tear-free).
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+            };
+            // SAFETY: hwnd is a valid window owned by this thread.
+            match unsafe { factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) } {
+                Ok(t) => self.target = Some(t),
+                Err(_) => return false,
             }
+        }
+        let Some(target) = &self.target else {
+            return false;
         };
 
         // SAFETY: target matches hwnd; keep pixel size and DPI synced with physical client bounds.
@@ -526,31 +534,47 @@ impl D2dPresenter {
                 };
                 if target.Resize(&size).is_err() {
                     self.target = None;
+                    self.bitmap = None;
                     return false;
                 }
             }
             target.SetDpi(pres.target_dpi, pres.target_dpi);
             let bgra = canvas.to_bgra_premultiplied();
             let bmp_dpi = 96.0 * canvas.scale();
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: bmp_dpi,
-                dpiY: bmp_dpi,
+            let dpi_bits = bmp_dpi.to_bits();
+            let needs_new_bmp = match &self.bitmap {
+                Some((bmp, w, h, d)) if *w == src_w && *h == src_h && *d == dpi_bits => bmp
+                    .CopyFromMemory(None, bgra.as_ptr() as *const c_void, src_w * 4)
+                    .is_err(),
+                _ => true,
             };
-            let bitmap = match target.CreateBitmap(
-                D2D_SIZE_U {
-                    width: src_w,
-                    height: src_h,
-                },
-                Some(bgra.as_ptr() as *const c_void),
-                src_w * 4,
-                &props,
-            ) {
-                Ok(b) => b,
-                Err(_) => return false,
+            if needs_new_bmp {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: bmp_dpi,
+                    dpiY: bmp_dpi,
+                };
+                match target.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: src_w,
+                        height: src_h,
+                    },
+                    Some(bgra.as_ptr() as *const c_void),
+                    src_w * 4,
+                    &props,
+                ) {
+                    Ok(b) => self.bitmap = Some((b, src_w, src_h, dpi_bits)),
+                    Err(_) => {
+                        self.bitmap = None;
+                        return false;
+                    }
+                }
+            }
+            let Some((bitmap, _, _, _)) = &self.bitmap else {
+                return false;
             };
             let dest = D2D_RECT_F {
                 left: 0.0,
@@ -564,9 +588,10 @@ impl D2dPresenter {
                 D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
             };
             target.BeginDraw();
-            target.DrawBitmap(&bitmap, Some(&dest), 1.0, interp, None);
+            target.DrawBitmap(bitmap, Some(&dest), 1.0, interp, None);
             if target.EndDraw(None, None).is_err() {
                 self.target = None;
+                self.bitmap = None;
                 return false;
             }
         }
