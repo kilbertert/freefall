@@ -888,7 +888,9 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::Guide && matches!(line, Line::Open { .. } | Line::Copy { .. }) {
             return Err(GUIDE_REFUSAL.into());
         }
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        let has_background_target =
+            target.is_some() || (!line.is_element() && self.b.input.supports_unbound_background());
+        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, has_background_target)?;
         if line.is_element() {
             return self.run_element(c, &line);
         }

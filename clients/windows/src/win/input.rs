@@ -35,9 +35,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW,
-    GetWindowThreadProcessId, IsWindow, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
+    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GUITHREADINFO, GWL_STYLE, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId, IsWindow,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
 };
 use windows::core::BSTR;
 
@@ -111,6 +112,49 @@ impl WinInput {
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
+}
+
+/// Hit-test `screen`, looking past Freefall's own click-through overlay
+/// windows (`WS_EX_TRANSPARENT` is only skipped by `WindowFromPoint` on the
+/// overlay's own thread) while still honoring interactive pill hit rects.
+fn window_at_point(screen: POINT) -> HWND {
+    // SAFETY: read-only Win32 point hit-test.
+    let h = unsafe { WindowFromPoint(screen) };
+    let snap = background::own_window_snapshot();
+    if !h.0.is_null() && !snap.click_through.contains(&(h.0 as isize)) {
+        return h;
+    }
+    let px = screen.x as f64;
+    let py = screen.y as f64;
+    if snap
+        .taking_clicks
+        .iter()
+        .any(|r| px >= r[0] && px <= r[0] + r[2] && py >= r[1] && py <= r[1] + r[3])
+    {
+        return h;
+    }
+    for w in probe::raw_windows() {
+        if !w.visible || w.cloaked || w.iconic || snap.click_through.contains(&w.hwnd) {
+            continue;
+        }
+        if screen.x >= w.bounds[0] && screen.x < w.bounds[2] && screen.y >= w.bounds[1] && screen.y < w.bounds[3] {
+            let mut cur = probe::hwnd(w.hwnd);
+            for _ in 0..32 {
+                let mut client = screen;
+                // SAFETY: valid live HWND from EnumWindows and stack POINT.
+                let next = unsafe {
+                    let _ = ScreenToClient(cur, &mut client);
+                    ChildWindowFromPointEx(cur, client, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+                };
+                if next.0.is_null() || next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            return cur;
+        }
+    }
+    h
 }
 
 /// The window is the bound instance's (same pid, same start time). Handles both
@@ -457,8 +501,7 @@ impl WinInput {
                 x: x.floor() as i32,
                 y: y.floor() as i32,
             };
-            // SAFETY: plain read-only hit-test on global desktop coordinates.
-            let h = unsafe { WindowFromPoint(screen) };
+            let h = window_at_point(screen);
             if h.0.is_null() {
                 return Err("no_target_app".into());
             }
@@ -548,8 +591,7 @@ impl WinInput {
                 x: x.floor() as i32,
                 y: y.floor() as i32,
             };
-            // SAFETY: plain hit-test; ownership verified before any UIA/message call.
-            let h = unsafe { WindowFromPoint(screen) };
+            let h = window_at_point(screen);
             if !owned_by(h, target) {
                 return Err("off_target_window".into());
             }
@@ -617,8 +659,7 @@ impl WinInput {
                         x: x.floor() as i32,
                         y: y.floor() as i32,
                     };
-                    // SAFETY: plain queries; the result is checked before use.
-                    let h = unsafe { WindowFromPoint(screen) };
+                    let h = window_at_point(screen);
                     if !owned_by(h, target) {
                         return Err("off_target_window".into());
                     }
@@ -640,8 +681,7 @@ impl WinInput {
                         x: x.floor() as i32,
                         y: y.floor() as i32,
                     };
-                    // SAFETY: as above.
-                    let h = unsafe { WindowFromPoint(screen) };
+                    let h = window_at_point(screen);
                     if !owned_by(h, target) {
                         return Err("off_target_window".into());
                     }
@@ -848,6 +888,10 @@ impl WinInput {
 impl Input for WinInput {
     fn name(&self) -> &'static str {
         "win32"
+    }
+
+    fn supports_unbound_background(&self) -> bool {
+        true
     }
 
     fn post(

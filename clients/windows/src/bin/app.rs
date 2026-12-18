@@ -1910,11 +1910,16 @@ mod desktop {
                             display: _,
                             withdrawn,
                         } => {
+                            let pt = self
+                                .overlay
+                                .as_ref()
+                                .map(|ov| ov.physical_to_logical(x, y))
+                                .unwrap_or_else(|| overlay::Point::new(x, y));
                             if let Ok(mut b) = self.buddy_model.lock() {
                                 if withdrawn {
-                                    b.cancel_preview(overlay::Point::new(x, y), now);
+                                    b.cancel_preview(pt, now);
                                 } else {
-                                    b.fly(overlay::Point::new(x, y), now);
+                                    b.fly(pt, now);
                                 }
                             }
                         }
@@ -1960,10 +1965,14 @@ mod desktop {
                                     b.clear_ink();
                                 }
                             } else if s.app.settings.drawing_on
-                                && let Some(item) = wire_ink_to_overlay(&ink, now)
-                                && let Ok(mut b) = self.buddy_model.lock()
+                                && let Some(mut item) = wire_ink_to_overlay(&ink, now)
                             {
-                                b.draw_ink(item);
+                                if let Some(ov) = &self.overlay {
+                                    item.rect = ov.physical_rect_to_logical(item.rect);
+                                }
+                                if let Ok(mut b) = self.buddy_model.lock() {
+                                    b.draw_ink(item);
+                                }
                             }
                         }
                         SessionUiEvent::SpokenReply { text } => {
