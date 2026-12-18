@@ -1741,6 +1741,9 @@ mod desktop {
             let mem = app.memory_context();
             let memory_text = (!mem.is_empty()).then_some(mem);
 
+            let use_fake_backends = std::env::var("FREEFALL_TEST_FAKE_BACKENDS").as_deref() == Ok("1")
+                && freefall_client_core::transport::loopback_addr(&set.brain_url).is_ok();
+
             SessionConnectConfig {
                 brain_url: set.brain_url.clone(),
                 auto_start_brain: set.auto_start_brain,
@@ -1756,7 +1759,7 @@ mod desktop {
                 has_overlay: true,
                 drawings_visible: set.drawings_visible,
                 routines: false,
-                use_fake_backends: false,
+                use_fake_backends,
                 memory_text,
                 ..SessionConnectConfig::default()
             }
@@ -3499,6 +3502,9 @@ mod desktop {
             Mode::Guide => OnboardingMode::Guide,
             _ => OnboardingMode::Background,
         };
+        for cli in onboarding::AgentCli::ALL {
+            s.agent_accounts.insert(cli, onboarding::AgentAccountStatus::Missing);
+        }
         s
     }
 

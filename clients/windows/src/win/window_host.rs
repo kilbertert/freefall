@@ -1319,20 +1319,36 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let old_scale = state.dpi_scale.max(0.5);
             let scale = (new_dpi.max(96) as f32) / 96.0;
             state.dpi_scale = scale;
-            // SAFETY: lparam points to suggested RECT for the new monitor DPI.
+            // SAFETY: when Windows sends WM_DPICHANGED in-process, lparam points to a suggested RECT;
+            // when lparam is null (e.g. programmatic/cross-process DPI notification), scale current bounds safely.
             unsafe {
-                let suggested = &*(lparam.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                if lparam.0 != 0 {
+                    let suggested = &*(lparam.0 as *const RECT);
+                    let w = suggested.right - suggested.left;
+                    let h = suggested.bottom - suggested.top;
+                    if w > 0 && h > 0 {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            w,
+                            h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                } else {
+                    let mut rc = RECT::default();
+                    if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc).is_ok() {
+                        let ratio = scale / old_scale;
+                        let new_w = (((rc.right - rc.left) as f32) * ratio).round().max(120.0) as i32;
+                        let new_h = (((rc.bottom - rc.top) as f32) * ratio).round().max(120.0) as i32;
+                        let _ = SetWindowPos(hwnd, None, rc.left, rc.top, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
             }
             state.handler.on_event(HostEvent::DpiChanged { scale }, &handle);
             handle.request_repaint();

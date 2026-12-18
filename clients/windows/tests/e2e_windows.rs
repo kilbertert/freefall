@@ -897,16 +897,11 @@ mod live_gui_helpers {
         }
     }
 
-    pub fn send_dpi_changed(hwnd: HWND, dpi: u16, suggested: RECT) {
+    pub fn send_dpi_changed(hwnd: HWND, dpi: u16) {
         let wp = WPARAM(((dpi as usize) << 16) | (dpi as usize));
-        // SAFETY: suggested rect stays valid across synchronous SendMessageW.
+        // SAFETY: LPARAM(0) avoids passing a cross-process pointer; WindowHost scales safely from current bounds.
         unsafe {
-            let _ = SendMessageW(
-                hwnd,
-                WM_DPICHANGED,
-                Some(wp),
-                Some(LPARAM(&suggested as *const RECT as isize)),
-            );
+            let _ = SendMessageW(hwnd, WM_DPICHANGED, Some(wp), Some(LPARAM(0)));
         }
     }
 
@@ -1146,7 +1141,7 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     use freefall_windows::win::overlay::{OverlayConfig, WinOverlay};
     use freefall_windows::win::window_host::{HostEvent, HostHandle, HostHandler, WindowConfig, WindowHost};
     use live_gui_helpers as gui;
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::UpdateWindow;
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
 
@@ -1612,13 +1607,7 @@ fn live_freefall_exe_gui_workflow_and_60fps_smoothness() {
     eprintln!("live-gui e2e: shot06 (Settings Models) = {st06:?}");
 
     // Exercise WM_DPICHANGED at 144 DPI (1.5x scaling) and verify resize & hit-test responsiveness
-    let dpi_rect = RECT {
-        left: 80,
-        top: 80,
-        right: 80 + (700.0 * 1.5) as i32,
-        bottom: 80 + (520.0 * 1.5) as i32,
-    };
-    gui::send_dpi_changed(settings_win.hwnd, 144, dpi_rect);
+    gui::send_dpi_changed(settings_win.hwnd, 144);
     std::thread::sleep(Duration::from_millis(180));
     let (scaled_w, scaled_h) = gui::client_size(settings_win.hwnd);
     eprintln!("live-gui e2e: Settings after WM_DPICHANGED(144 DPI = 1.5x): {scaled_w}x{scaled_h}");

@@ -4637,7 +4637,7 @@ fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (
                         if let Some(c) = &mut canvas {
                             c.draw_text("Base URL", left + 14.0, my + 7.0, 1, true, ink2);
                         }
-                        let url_r = Rect::new(left + 72.0, my, content_w - 86.0, 26.0);
+                        let url_r = Rect::new(left + 86.0, my, content_w - 100.0, 26.0);
                         let url_val = state.local_base_url.as_deref().unwrap_or("");
                         let url_placeholder = url_val.is_empty();
                         let url_display = if url_placeholder {
