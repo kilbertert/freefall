@@ -364,7 +364,9 @@ impl LaunchConfig {
     /// files safely default to `onboarded = false`.
     pub fn discover(exe: &Path, state_dir: PathBuf) -> Self {
         let onboarded = read_onboarded_flag(&state_dir);
-        let brain_url = read_string_field(&state_dir, "brain_url").unwrap_or_else(|| DEFAULT_BRAIN_URL.to_string());
+        let brain_url = read_string_field(&state_dir, "brainURL")
+            .or_else(|| read_string_field(&state_dir, "brain_url"))
+            .unwrap_or_else(|| DEFAULT_BRAIN_URL.to_string());
         let bundled_python = brain::bundled_python(exe);
         Self {
             state_dir,
@@ -771,8 +773,11 @@ impl DesktopRuntime for DefaultDesktopRuntime {
 mod desktop_model {
     #![cfg_attr(not(windows), allow(dead_code))]
 
+    use std::fmt;
+
     use freefall_client_core::protocol::Mode;
     use freefall_windows::state::app_state::{self as st, AppState};
+    use freefall_windows::state::shortcuts as st_shortcuts;
     use freefall_windows::state::task_book;
     use freefall_windows::ui::canvas::Rect;
     use freefall_windows::ui::disclosure::{self, DisclosureConsent, DisclosureState};
@@ -794,7 +799,7 @@ mod desktop_model {
 
     /// Work queued from tray / window / hotkey / overlay callbacks and run by
     /// the UI thread between messages (never inside a window procedure).
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Clone, PartialEq)]
     pub enum UiCommand {
         TogglePopover {
             anchor: Option<Rect>,
@@ -809,21 +814,122 @@ mod desktop_model {
             text: String,
             replay: bool,
         },
+        ConfirmReply {
+            id: String,
+            approved: bool,
+        },
+        InsertAnswer(String),
+        ToggleLive,
         ToggleMic,
         TalkDown,
         TalkUp,
+        UpdateMicLevel(f64),
         StopAll,
         DisclosureAccepted,
         OnboardingFinished,
         SettingsChanged,
+        SaveCredential {
+            provider: String,
+            account: String,
+            secret: String,
+        },
+        RemoveCredential {
+            account: String,
+        },
         SpeakTest,
         MicTest(bool),
         OpenUri(String),
+        OpenBrainLog,
         ClearMemory,
         ReloadShortcuts,
         RestartBrain,
         CheckForUpdates,
         Quit,
+    }
+
+    impl fmt::Debug for UiCommand {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::TogglePopover { anchor } => f.debug_struct("TogglePopover").field("anchor", anchor).finish(),
+                Self::OpenCommandBox => f.write_str("OpenCommandBox"),
+                Self::Reopen => f.write_str("Reopen"),
+                Self::Open(s) => f.debug_tuple("Open").field(s).finish(),
+                Self::Close(s) => f.debug_tuple("Close").field(s).finish(),
+                Self::SelectMode(m) => f.debug_tuple("SelectMode").field(m).finish(),
+                Self::Ask { text, replay } => f
+                    .debug_struct("Ask")
+                    .field("text", text)
+                    .field("replay", replay)
+                    .finish(),
+                Self::ConfirmReply { id, approved } => f
+                    .debug_struct("ConfirmReply")
+                    .field("id", id)
+                    .field("approved", approved)
+                    .finish(),
+                Self::InsertAnswer(t) => f.debug_tuple("InsertAnswer").field(&t.len()).finish(),
+                Self::ToggleLive => f.write_str("ToggleLive"),
+                Self::ToggleMic => f.write_str("ToggleMic"),
+                Self::TalkDown => f.write_str("TalkDown"),
+                Self::TalkUp => f.write_str("TalkUp"),
+                Self::UpdateMicLevel(v) => f.debug_tuple("UpdateMicLevel").field(v).finish(),
+                Self::StopAll => f.write_str("StopAll"),
+                Self::DisclosureAccepted => f.write_str("DisclosureAccepted"),
+                Self::OnboardingFinished => f.write_str("OnboardingFinished"),
+                Self::SettingsChanged => f.write_str("SettingsChanged"),
+                Self::SaveCredential {
+                    provider,
+                    account,
+                    secret: _,
+                } => f
+                    .debug_struct("SaveCredential")
+                    .field("provider", provider)
+                    .field("account", account)
+                    .field("secret", &"<redacted>")
+                    .finish(),
+                Self::RemoveCredential { account } => {
+                    f.debug_struct("RemoveCredential").field("account", account).finish()
+                }
+                Self::SpeakTest => f.write_str("SpeakTest"),
+                Self::MicTest(on) => f.debug_tuple("MicTest").field(on).finish(),
+                Self::OpenUri(u) => f.debug_tuple("OpenUri").field(u).finish(),
+                Self::OpenBrainLog => f.write_str("OpenBrainLog"),
+                Self::ClearMemory => f.write_str("ClearMemory"),
+                Self::ReloadShortcuts => f.write_str("ReloadShortcuts"),
+                Self::RestartBrain => f.write_str("RestartBrain"),
+                Self::CheckForUpdates => f.write_str("CheckForUpdates"),
+                Self::Quit => f.write_str("Quit"),
+            }
+        }
+    }
+
+    pub fn to_settings_shortcut(s: &st_shortcuts::Shortcut) -> settings::Shortcut {
+        let mut mods = settings::ModSet::EMPTY;
+        for m in &s.modifiers {
+            match m {
+                st_shortcuts::Modifier::Control => mods = mods.union(settings::ModSet::CTRL),
+                st_shortcuts::Modifier::Alt => mods = mods.union(settings::ModSet::ALT),
+                st_shortcuts::Modifier::Shift => mods = mods.union(settings::ModSet::SHIFT),
+                st_shortcuts::Modifier::Win => mods = mods.union(settings::ModSet::WIN),
+            }
+        }
+        settings::Shortcut::new(s.vk, mods)
+    }
+
+    pub fn from_settings_shortcut(s: settings::Shortcut) -> st_shortcuts::Shortcut {
+        let mut mods = Vec::new();
+        if s.modifiers.contains(settings::ModSet::CTRL) {
+            mods.push(st_shortcuts::Modifier::Control);
+        }
+        if s.modifiers.contains(settings::ModSet::ALT) {
+            mods.push(st_shortcuts::Modifier::Alt);
+        }
+        if s.modifiers.contains(settings::ModSet::SHIFT) {
+            mods.push(st_shortcuts::Modifier::Shift);
+        }
+        if s.modifiers.contains(settings::ModSet::WIN) {
+            mods.push(st_shortcuts::Modifier::Win);
+        }
+        st_shortcuts::Shortcut::new(s.vk, mods)
     }
 
     pub fn input_mode(mode: Mode) -> InputMode {
@@ -1052,6 +1158,16 @@ mod desktop_model {
     /// and scroll come from `prev`).
     pub fn settings_state(app: &AppState, prev: &SettingsState) -> SettingsState {
         let s = &app.settings;
+        let key_account = freefall_windows::state::models::provider_named(&s.provider)
+            .key_account
+            .unwrap_or("")
+            .to_string();
+        let saved_key_accounts: std::collections::BTreeSet<String> = app
+            .creds
+            .accounts()
+            .into_iter()
+            .filter(|a| app.key_is_saved(a))
+            .collect();
         SettingsState {
             pane: prev.pane,
             scroll_offset: prev.scroll_offset,
@@ -1063,16 +1179,35 @@ mod desktop_model {
             drawings_visible: s.drawings_visible,
             update_daily: s.update_daily,
             auto_start_brain: s.auto_start_brain,
-            brain_url: s.brain_url.clone(),
+            brain_url: if prev.focused_field == Some(settings::SettingsTextField::BrainUrl) {
+                prev.brain_url.clone()
+            } else {
+                s.brain_url.clone()
+            },
             brain_note: app.brain_note.clone(),
             voice_local: s.voice_local,
-            stt_language: s.voice_language.clone(),
+            stt_language: if prev.focused_field == Some(settings::SettingsTextField::SttLanguage) {
+                prev.stt_language.clone()
+            } else {
+                s.voice_language.clone()
+            },
             speech_model: s.speech_model.clone(),
             voice_on: s.voice_on,
             voice_name: s.voice_name.clone(),
             voice_rate: s.voice_rate,
             provider: s.provider.clone(),
-            model: s.model.clone(),
+            model: if prev.focused_field == Some(settings::SettingsTextField::Model) {
+                prev.model.clone()
+            } else {
+                s.model.clone()
+            },
+            key_account,
+            saved_key_accounts,
+            talk_shortcut: to_settings_shortcut(&s.companion.talk),
+            open_shortcut: s.companion.open.as_ref().map(to_settings_shortcut),
+            stop_shortcut: s.companion.stop.as_ref().map(to_settings_shortcut),
+            shortcut_note: app.shortcut_note.clone(),
+            open_shortcut_note: app.open_shortcut_note.clone(),
             confirm_risky: s.confirm_risky,
             countdown_s: s.countdown,
             drive_consent: s.drive_consent,
@@ -1099,11 +1234,24 @@ mod desktop_model {
             s.drawings_visible = view.drawings_visible;
             s.update_daily = view.update_daily;
             s.auto_start_brain = view.auto_start_brain;
+            if !view.brain_url.trim().is_empty() {
+                s.brain_url = view.brain_url.trim().to_string();
+            }
             s.voice_local = view.voice_local;
             s.voice_language = view.stt_language.clone();
             s.speech_model = view.speech_model.clone();
             s.voice_on = view.voice_on;
+            s.voice_name = view.voice_name.clone();
             s.voice_rate = view.voice_rate;
+            if !view.provider.trim().is_empty() {
+                s.provider = view.provider.clone();
+            }
+            if !view.model.trim().is_empty() {
+                s.model = view.model.clone();
+            }
+            s.companion.talk = from_settings_shortcut(view.talk_shortcut);
+            s.companion.open = view.open_shortcut.map(from_settings_shortcut);
+            s.companion.stop = view.stop_shortcut.map(from_settings_shortcut);
             s.confirm_risky = view.confirm_risky;
             s.let_model_see_freefall = view.let_model_see_freefall;
             s.companion.memory_enabled = view.memory_enabled;
@@ -1127,6 +1275,7 @@ mod desktop_model {
             PopoverAction::ChangeShortcut => UiCommand::Open(Surface::Settings),
             PopoverAction::OpenHistory | PopoverAction::SelectRecentTask(_) => UiCommand::Open(Surface::History),
             PopoverAction::RetryBrain => UiCommand::RestartBrain,
+            PopoverAction::ToggleLive => UiCommand::ToggleLive,
             PopoverAction::ToggleMic => UiCommand::ToggleMic,
             PopoverAction::SubmitAsk(text) => UiCommand::Ask {
                 text: text.clone(),
@@ -1146,10 +1295,23 @@ mod desktop_model {
             SettingsEffect::BrainSettingsChanged | SettingsEffect::ReconnectBrain | SettingsEffect::RestartBrain => {
                 UiCommand::RestartBrain
             }
+            SettingsEffect::OpenBrainLog(_) => UiCommand::OpenBrainLog,
             SettingsEffect::RunOnboardingAgain => UiCommand::Open(Surface::Onboarding),
             SettingsEffect::StartMicTest => UiCommand::MicTest(true),
             SettingsEffect::StopMicTest => UiCommand::MicTest(false),
             SettingsEffect::PlayTestReply => UiCommand::SpeakTest,
+            SettingsEffect::SaveCredential {
+                provider,
+                account,
+                secret,
+            } => UiCommand::SaveCredential {
+                provider: provider.clone(),
+                account: account.clone(),
+                secret: secret.clone(),
+            },
+            SettingsEffect::RemoveCredential { account, .. } => UiCommand::RemoveCredential {
+                account: account.clone(),
+            },
             SettingsEffect::ShortcutsChanged => UiCommand::ReloadShortcuts,
             SettingsEffect::ClearMemory => UiCommand::ClearMemory,
             SettingsEffect::OpenSystemSettings(uri) | SettingsEffect::OpenUrl(uri) => UiCommand::OpenUri(uri.clone()),
@@ -1207,6 +1369,7 @@ mod desktop_model {
             "privacy:let_model_see" => SettingsAction::SetLetModelSeeFreefall(!s.let_model_see_freefall),
             "privacy:memory_enabled" => SettingsAction::SetMemoryEnabled(!s.memory_enabled),
             "privacy:clear_memory" => SettingsAction::ClearMemory,
+            "privacy:copy_report" | "about:copy_report" => SettingsAction::CopyDiagnosticReport { clipboard_ok: true },
             "privacy:confirm_remove_notes" => SettingsAction::ConfirmRemoveAppNotes,
             "privacy:cancel_remove_notes" => SettingsAction::CancelRemoveAppNotes,
             "about:update_daily" => SettingsAction::SetUpdateDaily(!s.update_daily),
@@ -1229,27 +1392,35 @@ mod desktop_model {
 #[cfg(windows)]
 mod desktop {
     use std::cell::RefCell;
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::mem::size_of;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
-    use freefall_client_core::protocol::Mode;
+    use freefall_client_core::protocol::{InkDraw, InkShape as WireInkShape, Mode};
+    use freefall_client_core::safety::PointerTolerance as CorePointerTolerance;
     use freefall_windows::audio::mic::{ChunkCallback, LevelCallback, MicController, PcmSink};
     use freefall_windows::audio::tts::SpeechEngine;
-    use freefall_windows::brain::{self, Ensured};
+    use freefall_windows::brain::BrainSpawnOptions;
+    use freefall_windows::desktop_session::{
+        self, DesktopSession, SessionCaptureScope, SessionCommand, SessionConnectConfig, SessionUiEvent,
+    };
     use freefall_windows::draw::DrawingStore;
     use freefall_windows::hooks::{self, Pumped};
-    use freefall_windows::overlay::{self, BuddyModel, OverlayLayerKind};
+    use freefall_windows::overlay::{self, BuddyModel, Ink, InkShape, OverlayLayerKind};
     use freefall_windows::state::app_state::{self as st, AppState, AskOutcome, ConnectionStatus};
     use freefall_windows::state::creds::CredentialStore;
     use freefall_windows::state::json::{default_user_freefall_dir, now_epoch_secs};
+    use freefall_windows::state::models::brain_key_accounts;
     use freefall_windows::state::readiness::{MicrophoneGrant, Permissions};
     use freefall_windows::state::shortcuts::HotkeyEvent;
     use freefall_windows::ui::canvas::{Canvas, Point, Rect, Size};
     use freefall_windows::ui::disclosure::{self, DisclosureAction, DisclosureLayout, DisclosureState, DisclosureView};
-    use freefall_windows::ui::history::{self, HistoryAction, HistoryEffect, HistoryLayout, HistoryState};
+    use freefall_windows::ui::history::{
+        self, HistoryAction, HistoryEffect, HistoryLayout, HistoryState, HistoryViewInteraction,
+    };
     use freefall_windows::ui::onboarding::{
         self, CaptureScopeChoice, OnboardingAction, OnboardingMode, OnboardingScene, OnboardingState,
         WindowsPermissions,
@@ -1262,7 +1433,7 @@ mod desktop {
     use freefall_windows::win::audio::{VoicePlayer, WasapiMicStreamer, WinAudioInputs};
     use freefall_windows::win::creds::WinCredentialStore;
     use freefall_windows::win::hotkeys::{HotkeyManager, probe_windows_input};
-    use freefall_windows::win::overlay::{OverlayConfig, WinOverlay};
+    use freefall_windows::win::overlay::{OnConfirmCallback, OverlayConfig, WinOverlay};
     use freefall_windows::win::startup;
     use freefall_windows::win::tray::{TrayAction, TrayController, TrayViewState};
     use freefall_windows::win::tts::SapiSystemSpeech;
@@ -1279,12 +1450,13 @@ mod desktop {
     use windows::core::{HSTRING, PCWSTR};
 
     use super::desktop_model::{self, Surface, UiCommand};
-    use super::{InitialSurface, LaunchConfig, STATE_DIR_ENV};
+    use super::{APP_VERSION, InitialSurface, LaunchConfig, STATE_DIR_ENV};
 
     const WM_APP_DRAIN: u32 = WM_APP + 201;
-    const POLL_INTERVAL_MS: u32 = 25;
+    const POLL_INTERVAL_MS: u32 = 16;
 
     const VK_BACK: u16 = 0x08;
+    const VK_ESCAPE: u16 = 0x1B;
     const VK_END: u16 = 0x23;
     const VK_HOME: u16 = 0x24;
     const VK_LEFT: u16 = 0x25;
@@ -1292,7 +1464,7 @@ mod desktop {
     const VK_DELETE: u16 = 0x2E;
 
     /// Thread-safe queue of [`UiCommand`]s + UI-thread wake handle so callbacks
-    /// from Win32 WndProcs or background overlay threads never re-entrantly
+    /// from Win32 WndProcs or background overlay/session threads never re-entrantly
     /// borrow desktop state.
     #[derive(Clone)]
     struct CommandBus {
@@ -1310,6 +1482,10 @@ mod desktop {
 
         fn push(&self, cmd: UiCommand) {
             self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(cmd);
+            self.wake();
+        }
+
+        fn wake(&self) {
             // SAFETY: wakes GetMessageW on the UI thread immediately.
             unsafe {
                 let _ = PostThreadMessageW(self.ui_thread_id, WM_APP_DRAIN, WPARAM(0), LPARAM(0));
@@ -1326,6 +1502,7 @@ mod desktop {
     struct SharedUi {
         app: AppState,
         exe: PathBuf,
+        state_dir: PathBuf,
         popover: PopoverState,
         onboarding: OnboardingState,
         settings: SettingsState,
@@ -1343,13 +1520,18 @@ mod desktop {
             self.settings = desktop_model::settings_state(&self.app, &self.settings);
             self.settings.launch_at_sign_in = startup::is_launch_at_signin_enabled();
         }
+
+        fn brain_log_path(&self) -> PathBuf {
+            self.state_dir.join("Logs").join("brain.log")
+        }
     }
 
     /// Integrated Windows desktop runtime owning tray, all 5 native windows,
     /// 60 Hz companion overlay, guide drawing store, global hotkeys, lazy
-    /// WASAPI/SAPI audio, and the managed bundled brain.
+    /// WASAPI/SAPI audio, and the non-blocking background [`DesktopSession`].
     pub struct Desktop {
         exe: PathBuf,
+        state_dir: PathBuf,
         bus: CommandBus,
         shared: Rc<RefCell<SharedUi>>,
         tray: Option<TrayController>,
@@ -1363,8 +1545,9 @@ mod desktop {
         voice_player: Option<VoicePlayer>,
         /// Lazy SAPI5 spoken-reply engine (constructed only when speaking).
         sapi_tts: Option<SapiSystemSpeech>,
-        /// Managed bundled brain (started only once onboarded; stopped on Drop).
-        brain: Option<Ensured>,
+        /// Dedicated non-blocking background brain + WebSocket session worker.
+        session: DesktopSession,
+        started_at: Instant,
         popover_win: Option<WindowHost>,
         onboarding_win: Option<WindowHost>,
         settings_win: Option<WindowHost>,
@@ -1378,7 +1561,7 @@ mod desktop {
             let ui_thread_id = unsafe { GetCurrentThreadId() };
             let bus = CommandBus::new(ui_thread_id);
 
-            let state_dir = &config.state_dir;
+            let state_dir = config.state_dir.clone();
             let memory_dir = if std::env::var_os(STATE_DIR_ENV).is_some_and(|v| !v.is_empty()) {
                 state_dir.join("memory")
             } else {
@@ -1400,6 +1583,7 @@ mod desktop {
             let mut shared_ui = SharedUi {
                 app,
                 exe: exe.to_path_buf(),
+                state_dir: state_dir.clone(),
                 popover: PopoverState::default(),
                 onboarding,
                 settings: SettingsState::default(),
@@ -1414,8 +1598,12 @@ mod desktop {
                 overlay::monotonic_now(),
             )));
 
+            let wake_bus = bus.clone();
+            let session = DesktopSession::spawn(move || wake_bus.wake());
+
             Ok(Self {
                 exe: exe.to_path_buf(),
+                state_dir,
                 bus,
                 shared: Rc::new(RefCell::new(shared_ui)),
                 tray: None,
@@ -1426,7 +1614,8 @@ mod desktop {
                 mic: None,
                 voice_player: None,
                 sapi_tts: None,
-                brain: None,
+                session,
+                started_at: Instant::now(),
                 popover_win: None,
                 onboarding_win: None,
                 settings_win: None,
@@ -1455,8 +1644,8 @@ mod desktop {
             Ok(())
         }
 
-        /// Start the 60 Hz layered overlay and global hotkeys (best-effort so
-        /// missing permissions or blocked hotkeys degrade gracefully into UI notes).
+        /// Start the 60 Hz layered overlay (with Stop + Confirmation pill callbacks)
+        /// and global hotkeys.
         pub fn start_companion(&mut self) {
             let (cfg, show_buddy) = {
                 let s = self.shared.borrow();
@@ -1477,7 +1666,13 @@ mod desktop {
             let on_stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 bus_stop.push(UiCommand::StopAll);
             });
-            if let Ok(ov) = WinOverlay::start(Arc::clone(&self.buddy_model), cfg, Some(on_stop)) {
+            let bus_confirm = self.bus.clone();
+            let on_confirm: OnConfirmCallback = Arc::new(move |id, approved| {
+                bus_confirm.push(UiCommand::ConfirmReply { id, approved });
+            });
+            if let Ok(ov) =
+                WinOverlay::start_with_callbacks(Arc::clone(&self.buddy_model), cfg, Some(on_stop), Some(on_confirm))
+            {
                 if !show_buddy {
                     ov.hide();
                 }
@@ -1514,39 +1709,70 @@ mod desktop {
             self.refresh_tray();
         }
 
-        pub fn ensure_brain(&mut self) {
-            let (url, auto_start) = {
-                let s = self.shared.borrow();
-                (s.app.settings.brain_url.clone(), s.app.settings.auto_start_brain)
+        fn build_connect_config(&self) -> SessionConnectConfig {
+            let s = self.shared.borrow();
+            let app = &s.app;
+            let set = &app.settings;
+
+            let accounts = brain_key_accounts(&set.provider, &set.live_provider);
+            let env_keys: BTreeMap<String, String> = app.creds.keys_for(&accounts);
+
+            let mut spawn_options = BrainSpawnOptions::for_gui();
+            spawn_options.hide_console_window = true;
+            spawn_options.provider = Some(app.provider_spec());
+            spawn_options.decider = app.decider_spec();
+            spawn_options.stt = freefall_windows::state::models::LocalSpeechModel::named(Some(&set.speech_model))
+                .map(|m| m.id.to_string())
+                .or_else(|| set.voice_local.then(|| "whisper-local".to_string()));
+            spawn_options.env_keys = env_keys;
+            spawn_options.log_file = Some(s.brain_log_path());
+
+            let capture_scope = match set.capture_mode {
+                st::CaptureMode::Screen => SessionCaptureScope::FullScreen { display: 1 },
+                st::CaptureMode::App => SessionCaptureScope::Private {
+                    app_name: set.private_app.clone(),
+                },
             };
-            if !auto_start {
-                return;
+            let pointer_tolerance = match set.pointer_tolerance {
+                st::PointerTolerance::Sensitive => CorePointerTolerance::Sensitive,
+                st::PointerTolerance::Standard => CorePointerTolerance::Standard,
+                st::PointerTolerance::Assistive => CorePointerTolerance::Assistive,
+            };
+            let mem = app.memory_context();
+            let memory_text = (!mem.is_empty()).then_some(mem);
+
+            SessionConnectConfig {
+                brain_url: set.brain_url.clone(),
+                auto_start_brain: set.auto_start_brain,
+                exe_path: self.exe.clone(),
+                spawn_options,
+                mode: app.effective_mode(),
+                drive_consent: set.drive_consent,
+                capture_scope,
+                pointer_tolerance,
+                confirmations: set.confirm_risky,
+                confirm_countdown_s: f64::from(set.countdown),
+                app_notes: true,
+                has_overlay: true,
+                drawings_visible: set.drawings_visible,
+                routines: false,
+                use_fake_backends: false,
+                memory_text,
+                ..SessionConnectConfig::default()
             }
-            match brain::ensure(&url, &self.exe, brain::START_WAIT) {
-                Ok(ensured) => {
-                    let running = ensured.started.is_some()
-                        || freefall_client_core::transport::loopback_addr(&ensured.url)
-                            .map(brain::listening)
-                            .unwrap_or(false);
-                    self.brain = Some(ensured);
-                    let mut s = self.shared.borrow_mut();
-                    s.app.brain_running = running;
-                    s.app.brain_note = None;
-                    s.app.status = if running {
-                        ConnectionStatus::Connected
-                    } else {
-                        ConnectionStatus::Off
-                    };
-                    s.sync_projections();
-                }
-                Err(err) => {
-                    let mut s = self.shared.borrow_mut();
-                    s.app.brain_running = false;
-                    s.app.brain_note = Some(err.clone());
-                    s.app.status = ConnectionStatus::Unreachable(err);
-                    s.sync_projections();
-                }
+        }
+
+        /// Enqueue non-blocking background brain startup + live WebSocket connection.
+        /// Never blocks the Win32 UI thread!
+        pub fn ensure_brain(&mut self) {
+            let cfg = self.build_connect_config();
+            {
+                let mut s = self.shared.borrow_mut();
+                s.app.status = ConnectionStatus::Connecting;
+                s.app.brain_note = None;
+                s.sync_projections();
             }
+            let _ = self.session.send(SessionCommand::Connect(cfg));
             self.refresh_tray();
             self.repaint_open_windows();
         }
@@ -1559,8 +1785,8 @@ mod desktop {
         }
 
         pub fn run(&mut self) -> Result<(), String> {
-            // Periodic lightweight timer drains global hotkey events and updates
-            // live UI without busy-spinning.
+            // Lightweight 60 Hz UI timer drains global hotkeys, background session
+            // events, and drives Onboarding PracticeStage animations ONLY when active.
             // SAFETY: UI thread timer cleared with KillTimer before run() returns.
             let timer_id = unsafe { SetTimer(None, 0, POLL_INTERVAL_MS, None) };
 
@@ -1573,7 +1799,9 @@ mod desktop {
                         DispatchMessageW(&msg);
                     }
                     self.poll_hotkeys();
+                    self.drain_session_events();
                     self.drain_commands();
+                    self.tick_onboarding_animation();
                 }
                 if timer_id != 0 {
                     let _ = KillTimer(None, timer_id);
@@ -1582,6 +1810,17 @@ mod desktop {
 
             self.shutdown();
             Ok(())
+        }
+
+        fn tick_onboarding_animation(&mut self) {
+            let Some(win) = &self.onboarding_win else {
+                return;
+            };
+            let now_ms = self.started_at.elapsed().as_millis() as u64;
+            let active = self.shared.borrow_mut().onboarding.tick_animation(now_ms);
+            if active {
+                win.handle().request_repaint();
+            }
         }
 
         fn poll_hotkeys(&mut self) {
@@ -1598,6 +1837,182 @@ mod desktop {
                 };
                 self.bus.push(cmd);
             }
+        }
+
+        fn drain_session_events(&mut self) {
+            let events = self.session.drain_events();
+            if events.is_empty() {
+                return;
+            }
+            let now = overlay::monotonic_now();
+            let mut speak_replies: Vec<String> = Vec::new();
+            let mut pcm_chunks: Vec<Vec<u8>> = Vec::new();
+            let mut queued_asks: Vec<(String, bool)> = Vec::new();
+
+            {
+                let mut s = self.shared.borrow_mut();
+                for ev in events {
+                    match ev {
+                        SessionUiEvent::Connecting => {
+                            s.app.status = ConnectionStatus::Connecting;
+                        }
+                        SessionUiEvent::Connected {
+                            session_id,
+                            recipients,
+                            verified: _,
+                        } => {
+                            s.app.status = ConnectionStatus::Connected;
+                            s.app.brain_running = true;
+                            s.app.brain_note = None;
+                            s.app.brain_session = Some(session_id);
+                            s.app.brain_reports_specs = recipients;
+                            if !s.app.pending_text.is_empty() && s.app.disclosure_accepted() {
+                                for pending in s.app.pending_text.drain(..) {
+                                    queued_asks.push((pending.text, pending.replay));
+                                }
+                            }
+                        }
+                        SessionUiEvent::Unreachable { error } => {
+                            s.app.status = ConnectionStatus::Unreachable(error.clone());
+                            s.app.brain_running = false;
+                            s.app.brain_note = Some(error);
+                        }
+                        SessionUiEvent::LabelChanged { label, detail } => {
+                            s.app.label = st::BuddyState::from_wire_label(&label);
+                            let listening = s.app.listening;
+                            if let Ok(mut b) = self.buddy_model.lock() {
+                                b.set_protocol_label(&label, detail.as_deref(), listening, now);
+                            }
+                        }
+                        SessionUiEvent::BuddyFlyTo {
+                            x,
+                            y,
+                            display: _,
+                            withdrawn,
+                        } => {
+                            if let Ok(mut b) = self.buddy_model.lock() {
+                                if withdrawn {
+                                    b.cancel_preview(overlay::Point::new(x, y), now);
+                                } else {
+                                    b.fly(overlay::Point::new(x, y), now);
+                                }
+                            }
+                        }
+                        SessionUiEvent::TaskUpdated(task) => {
+                            let input = desktop_session::to_task_update_input(&task);
+                            s.app.on_task_updated(&input, now_epoch_secs());
+                        }
+                        SessionUiEvent::StepRecorded {
+                            cmd_id,
+                            line,
+                            ok,
+                            via,
+                            error: _,
+                            waited_ms,
+                        } => {
+                            s.app.on_command_done(&cmd_id, &line, ok, &via, waited_ms);
+                        }
+                        SessionUiEvent::ClockReported(report) => {
+                            let input = desktop_session::to_clock_report_input(&report);
+                            let _ = s.app.on_clock_report(&input);
+                        }
+                        SessionUiEvent::ConfirmRequested { id, summary, wait_secs } => {
+                            s.app.label = st::BuddyState::Waiting;
+                            if let Ok(mut b) = self.buddy_model.lock() {
+                                b.request_confirm(id, summary, wait_secs, now);
+                            }
+                        }
+                        SessionUiEvent::ConfirmCleared { id } => {
+                            if let Ok(mut b) = self.buddy_model.lock() {
+                                let should_clear = match (&id, &b.confirm) {
+                                    (None, Some(_)) => true,
+                                    (Some(target), Some(cur)) => &cur.id == target,
+                                    _ => false,
+                                };
+                                if should_clear {
+                                    b.confirm = None;
+                                }
+                            }
+                        }
+                        SessionUiEvent::InkDrawn(ink) => {
+                            if ink.shape == WireInkShape::Clear {
+                                if let Ok(mut b) = self.buddy_model.lock() {
+                                    b.clear_ink();
+                                }
+                            } else if s.app.settings.drawing_on
+                                && let Some(item) = wire_ink_to_overlay(&ink, now)
+                                && let Ok(mut b) = self.buddy_model.lock()
+                            {
+                                b.draw_ink(item);
+                            }
+                        }
+                        SessionUiEvent::SpokenReply { text } => {
+                            s.app.answer = Some(text.clone());
+                            s.app.answer_is_problem = false;
+                            if let Ok(mut b) = self.buddy_model.lock() {
+                                b.say(text.clone(), now);
+                            }
+                            if s.app.settings.voice_on && !s.app.live {
+                                speak_replies.push(text);
+                            }
+                        }
+                        SessionUiEvent::AnswerText { text, is_problem } => {
+                            s.app.answer = Some(text.clone());
+                            s.app.answer_is_problem = is_problem;
+                            if is_problem && let Ok(mut b) = self.buddy_model.lock() {
+                                b.show_error(&text, now);
+                            }
+                        }
+                        SessionUiEvent::LiveStateChanged(live_state) => {
+                            s.app.live = live_state.on;
+                            s.app.live_detail = live_state.error.or(live_state.provider);
+                        }
+                        SessionUiEvent::LiveTranscript(tr) => {
+                            if !tr.text.is_empty()
+                                && let Ok(mut b) = self.buddy_model.lock()
+                            {
+                                b.transcript(tr.text, now);
+                            }
+                        }
+                        SessionUiEvent::VoiceOutPcm { pcm16le, .. } => {
+                            if !pcm16le.is_empty() {
+                                pcm_chunks.push(pcm16le);
+                            }
+                        }
+                        SessionUiEvent::StoppedByUser => {
+                            s.app.listening = false;
+                            s.app.live = false;
+                            s.app.label = st::BuddyState::Idle;
+                            if let Ok(mut b) = self.buddy_model.lock() {
+                                b.set_state(overlay::BuddyState::Idle, None, now, overlay::Point::ZERO);
+                            }
+                        }
+                    }
+                }
+                s.sync_projections();
+            }
+
+            for (text, replay) in queued_asks {
+                let _ = self.session.send(SessionCommand::Ask { text, replay });
+            }
+            for reply in speak_replies {
+                self.speak_text(&reply);
+            }
+            if !pcm_chunks.is_empty() {
+                if self.voice_player.is_none()
+                    && let Ok(player) = VoicePlayer::new()
+                {
+                    self.voice_player = Some(player);
+                }
+                if let Some(player) = &self.voice_player {
+                    for chunk in pcm_chunks {
+                        player.play(&chunk);
+                    }
+                }
+            }
+
+            self.refresh_tray();
+            self.repaint_open_windows();
         }
 
         fn drain_commands(&mut self) {
@@ -1624,7 +2039,6 @@ mod desktop {
                 UiCommand::OpenCommandBox => {
                     let onboarded = self.shared.borrow().app.settings.onboarded;
                     if onboarded {
-                        // Opened by global shortcut: float near top-center of work area.
                         self.show_popover(None);
                     } else {
                         self.open_surface(Surface::Onboarding);
@@ -1641,15 +2055,44 @@ mod desktop {
                 UiCommand::Open(surface) => self.open_surface(surface),
                 UiCommand::Close(surface) => self.close_surface(surface),
                 UiCommand::SelectMode(mode) => {
+                    let proto_mode = desktop_model::protocol_mode(mode);
                     {
                         let mut s = self.shared.borrow_mut();
-                        s.app.set_mode(desktop_model::protocol_mode(mode));
+                        s.app.set_mode(proto_mode);
                         s.sync_projections();
                     }
+                    let _ = self.session.send(SessionCommand::UpdateMode(proto_mode));
                     self.refresh_tray();
                     self.repaint_open_windows();
                 }
                 UiCommand::Ask { text, replay } => self.handle_ask(&text, replay),
+                UiCommand::ConfirmReply { id, approved } => {
+                    let _ = self.session.send(SessionCommand::ConfirmReply { id, approved });
+                    self.repaint_open_windows();
+                }
+                UiCommand::InsertAnswer(text) => {
+                    let _ = self.session.send(SessionCommand::AnswerInsert { text });
+                }
+                UiCommand::ToggleLive => {
+                    let (currently_live, provider, speak, voice_local) = {
+                        let s = self.shared.borrow();
+                        (
+                            s.app.live,
+                            s.app.settings.live_provider.clone(),
+                            s.app.settings.voice_on,
+                            s.app.voice_kept_local(),
+                        )
+                    };
+                    if currently_live {
+                        let _ = self.session.send(SessionCommand::LiveStop);
+                    } else if !voice_local {
+                        let prov = (!provider.trim().is_empty()).then_some(provider);
+                        let _ = self.session.send(SessionCommand::LiveStart {
+                            provider: prov,
+                            speak: Some(speak),
+                        });
+                    }
+                }
                 UiCommand::ToggleMic => {
                     let active = self.mic.as_ref().is_some_and(MicController::is_open);
                     if active {
@@ -1660,6 +2103,29 @@ mod desktop {
                 }
                 UiCommand::TalkDown => self.start_ptt(),
                 UiCommand::TalkUp => self.stop_ptt(),
+                UiCommand::UpdateMicLevel(level) => {
+                    let mut repaint_ob = false;
+                    let mut repaint_set = false;
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        let lvl = level.clamp(0.0, 1.0) as f32;
+                        if (s.settings.mic_level - lvl).abs() > 0.02 {
+                            s.settings.mic_level = lvl;
+                            repaint_set = s.settings.mic_testing;
+                        }
+                        let dbfs = -60.0 + lvl * 60.0;
+                        if (s.onboarding.mic_test_dbfs - dbfs).abs() > 1.2 {
+                            s.onboarding.mic_test_dbfs = dbfs;
+                            repaint_ob = s.onboarding.ptt_testing;
+                        }
+                    }
+                    if repaint_ob && let Some(win) = &self.onboarding_win {
+                        win.handle().request_repaint();
+                    }
+                    if repaint_set && let Some(win) = &self.settings_win {
+                        win.handle().request_repaint();
+                    }
+                }
                 UiCommand::StopAll => self.stop_all(),
                 UiCommand::DisclosureAccepted => {
                     let pending_text = {
@@ -1689,6 +2155,32 @@ mod desktop {
                 }
                 UiCommand::SettingsChanged => {
                     self.apply_overlay_settings();
+                    self.push_live_settings_to_session();
+                    self.refresh_tray();
+                    self.repaint_open_windows();
+                }
+                UiCommand::SaveCredential {
+                    provider,
+                    account,
+                    secret,
+                } => {
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        let _ = s.app.save_api_key(&account, &secret);
+                        if !provider.trim().is_empty() {
+                            let _ = s.app.choose_model(&provider, None);
+                        }
+                        s.sync_projections();
+                    }
+                    self.refresh_tray();
+                    self.repaint_open_windows();
+                }
+                UiCommand::RemoveCredential { account } => {
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        let _ = s.app.delete_api_key(&account);
+                        s.sync_projections();
+                    }
                     self.refresh_tray();
                     self.repaint_open_windows();
                 }
@@ -1701,6 +2193,10 @@ mod desktop {
                     }
                 }
                 UiCommand::OpenUri(uri) => open_shell_uri(&uri),
+                UiCommand::OpenBrainLog => {
+                    let log_path = self.shared.borrow().brain_log_path();
+                    open_shell_path(&log_path);
+                }
                 UiCommand::ClearMemory => {
                     {
                         let mut s = self.shared.borrow_mut();
@@ -1711,9 +2207,17 @@ mod desktop {
                 }
                 UiCommand::ReloadShortcuts => self.start_hotkeys(),
                 UiCommand::RestartBrain => {
-                    self.brain = None;
                     if self.shared.borrow().app.settings.onboarded {
-                        self.ensure_brain();
+                        let cfg = self.build_connect_config();
+                        {
+                            let mut s = self.shared.borrow_mut();
+                            s.app.status = ConnectionStatus::Connecting;
+                            s.app.brain_note = None;
+                            s.sync_projections();
+                        }
+                        let _ = self.session.send(SessionCommand::Reconnect(Some(cfg)));
+                        self.refresh_tray();
+                        self.repaint_open_windows();
                     }
                 }
                 UiCommand::CheckForUpdates => {
@@ -1723,6 +2227,35 @@ mod desktop {
                     WindowHost::post_quit(0);
                 }
             }
+        }
+
+        fn push_live_settings_to_session(&self) {
+            let (mode, drive_consent, scope, confirm_risky, countdown_s, drawings_visible) = {
+                let s = self.shared.borrow();
+                let set = &s.app.settings;
+                let scope = match set.capture_mode {
+                    st::CaptureMode::Screen => SessionCaptureScope::FullScreen { display: 1 },
+                    st::CaptureMode::App => SessionCaptureScope::Private {
+                        app_name: set.private_app.clone(),
+                    },
+                };
+                (
+                    s.app.effective_mode(),
+                    set.drive_consent,
+                    scope,
+                    set.confirm_risky,
+                    f64::from(set.countdown),
+                    set.drawings_visible,
+                )
+            };
+            let _ = self.session.send(SessionCommand::UpdateMode(mode));
+            let _ = self.session.send(SessionCommand::UpdateDriveConsent(drive_consent));
+            let _ = self.session.send(SessionCommand::UpdateCaptureScope(scope));
+            let _ = self.session.send(SessionCommand::UpdateConfirmations {
+                enabled: confirm_risky,
+                countdown_s,
+            });
+            let _ = self.session.send(SessionCommand::UpdateDrawVisible(drawings_visible));
         }
 
         fn handle_ask(&mut self, text: &str, replay: bool) {
@@ -1753,12 +2286,8 @@ mod desktop {
                         s.app.answer = Some(problem.full.clone());
                         s.app.answer_is_problem = true;
                     }
-                    AskOutcome::QueuedAndConnect => {
-                        s.app.answer = Some(format!("Queued: {}", text.trim()));
-                        s.app.answer_is_problem = false;
-                    }
-                    AskOutcome::SendNow(req) => {
-                        s.app.answer = Some(format!("Sent: {}", req.text));
+                    AskOutcome::QueuedAndConnect | AskOutcome::SendNow(_) => {
+                        s.app.answer = None;
                         s.app.answer_is_problem = false;
                     }
                     AskOutcome::Empty => {}
@@ -1767,22 +2296,47 @@ mod desktop {
                 out
             };
 
-            if matches!(outcome, AskOutcome::QueuedAndConnect) && self.brain.is_none() {
-                self.ensure_brain();
+            match outcome {
+                AskOutcome::SendNow(req) => {
+                    let _ = self.session.send(SessionCommand::Ask {
+                        text: req.text,
+                        replay: req.replay,
+                    });
+                }
+                AskOutcome::QueuedAndConnect => {
+                    self.ensure_brain();
+                }
+                AskOutcome::Blocked(_) | AskOutcome::Empty => {}
             }
             self.refresh_tray();
             self.repaint_open_windows();
         }
 
         fn start_ptt(&mut self) {
+            if let Some(tts) = &self.sapi_tts {
+                tts.stop();
+            }
             let mic_uid = self.shared.borrow().app.settings.companion.microphone_uid.clone();
             let mic = self
                 .mic
                 .get_or_insert_with(|| MicController::new(WasapiMicStreamer::new(), WinAudioInputs));
             mic.set_saved_uid(mic_uid);
 
-            let on_chunk: ChunkCallback = Arc::new(|_pcm| {});
-            let on_level: LevelCallback = Arc::new(|_level| {});
+            let session_tx_bus = self.bus.clone();
+            let buddy_for_level = Arc::clone(&self.buddy_model);
+            let on_level: LevelCallback = Arc::new(move |level| {
+                if let Ok(mut b) = buddy_for_level.lock() {
+                    b.set_mic_level(level);
+                }
+                session_tx_bus.push(UiCommand::UpdateMicLevel(level));
+            });
+
+            // Forward 24 kHz mono PCM16LE audio chunks straight to DesktopSession.
+            let chunk_session_cmd = self.session.sender_handle();
+            let on_chunk: ChunkCallback = Arc::new(move |pcm| {
+                let _ = chunk_session_cmd.send(SessionCommand::AudioChunk(pcm.to_vec()));
+            });
+
             match mic.start_ptt(overlay::monotonic_now(), on_chunk, Some(on_level)) {
                 Ok(_) => {
                     {
@@ -1813,8 +2367,12 @@ mod desktop {
         }
 
         fn stop_ptt(&mut self) {
+            let was_open = self.mic.as_ref().is_some_and(MicController::is_open);
             if let Some(mic) = &mut self.mic {
                 mic.stop_ptt();
+            }
+            if was_open {
+                let _ = self.session.send(SessionCommand::AudioEnd { pointer: None });
             }
             {
                 let mut s = self.shared.borrow_mut();
@@ -1825,6 +2383,7 @@ mod desktop {
                 s.sync_projections();
             }
             if let Ok(mut b) = self.buddy_model.lock() {
+                b.set_mic_level(0.0);
                 b.set_state(
                     overlay::BuddyState::Idle,
                     None,
@@ -1847,7 +2406,12 @@ mod desktop {
                 player.flush();
                 player.stop();
             }
+            let _ = self.drawings.escape_pressed();
             let _ = self.drawings.clear(true);
+            for draw_ev in self.drawings.drain_events() {
+                let _ = self.session.send(SessionCommand::DrawEvent(draw_ev));
+            }
+            let _ = self.session.send(SessionCommand::StopAll);
             {
                 let mut s = self.shared.borrow_mut();
                 s.app.listening = false;
@@ -1857,6 +2421,8 @@ mod desktop {
                 s.sync_projections();
             }
             if let Ok(mut b) = self.buddy_model.lock() {
+                b.clear_ink();
+                b.confirm = None;
                 b.set_state(
                     overlay::BuddyState::Idle,
                     None,
@@ -1881,7 +2447,7 @@ mod desktop {
         }
 
         fn apply_overlay_settings(&mut self) {
-            let (show_buddy, visible_to_capture, drawings_visible, private_mode) = {
+            let (show_buddy, visible_to_capture, drawings_visible, private_mode, speed, follow_cursor) = {
                 let s = self.shared.borrow();
                 let set = &s.app.settings;
                 (
@@ -1889,8 +2455,20 @@ mod desktop {
                     set.let_model_see_freefall,
                     set.drawings_visible,
                     set.capture_mode == st::CaptureMode::App,
+                    set.speed,
+                    set.follow_cursor,
                 )
             };
+            if let Ok(mut b) = self.buddy_model.lock() {
+                b.speed = if speed < 0.25 {
+                    overlay::buddy::Speed::Slow
+                } else if speed > 0.75 {
+                    overlay::buddy::Speed::Fast
+                } else {
+                    overlay::buddy::Speed::Normal
+                };
+                b.follow_pointer = follow_cursor;
+            }
             if let Some(ov) = &self.overlay {
                 ov.set_visible_to_capture(visible_to_capture);
                 ov.set_capture_visibility(drawings_visible, private_mode);
@@ -2094,7 +2672,7 @@ mod desktop {
         }
 
         /// Deterministic teardown order: audio -> drawings -> windows ->
-        /// hotkeys -> overlay -> tray -> managed brain.
+        /// hotkeys -> overlay -> tray -> background session & managed brain.
         fn shutdown(&mut self) {
             if let Some(mic) = &mut self.mic {
                 mic.stop_all();
@@ -2118,7 +2696,8 @@ mod desktop {
             self.hotkeys = None;
             self.overlay = None;
             self.tray = None;
-            self.brain = None;
+            self.session.shutdown();
+            let _ = &self.state_dir;
         }
     }
 
@@ -2162,7 +2741,13 @@ mod desktop {
             match event {
                 HostEvent::MouseMove(pt) => {
                     self.hover = Some(pt);
-                    host.request_repaint();
+                    let changed = self
+                        .layout
+                        .as_ref()
+                        .is_some_and(|l| self.shared.borrow_mut().popover.update_hover(Some(pt), l));
+                    if changed {
+                        host.request_repaint();
+                    }
                 }
                 HostEvent::MouseDown {
                     pos,
@@ -2173,6 +2758,11 @@ mod desktop {
                             PopoverAction::CopyAnswer | PopoverAction::CopyReport => {
                                 if let Some(ans) = self.shared.borrow().popover.answer.clone() {
                                     let _ = host.write_clipboard(&ans);
+                                }
+                            }
+                            PopoverAction::InsertAnswer => {
+                                if let Some(ans) = self.shared.borrow().popover.answer_to_insert().map(str::to_string) {
+                                    self.bus.push(UiCommand::InsertAnswer(ans));
                                 }
                             }
                             _ => {}
@@ -2283,6 +2873,61 @@ mod desktop {
                 scene: None,
             }
         }
+
+        fn dispatch_onboarding_action(&self, action: OnboardingAction, host: &HostHandle) {
+            let mut open_uri = None;
+            let finished;
+            let mut test_mic = None;
+            let mut speak_test = false;
+            let mut save_cred: Option<(String, String, String)> = None;
+            {
+                let mut s = self.shared.borrow_mut();
+                let was_onboarded = s.onboarding.onboarded;
+                let prev_replies = s.onboarding.test_replies_played;
+                if matches!(action, OnboardingAction::CheckAndSaveKey)
+                    && let Some(account) = s.onboarding.chosen_provider().key_account
+                {
+                    let trimmed = s.onboarding.key_draft.value.trim().to_string();
+                    if !trimmed.is_empty() {
+                        save_cred = Some((s.onboarding.provider.clone(), account.to_string(), trimmed));
+                    }
+                }
+                let _ = s.onboarding.dispatch(action.clone());
+                if let Some(uri) = s.onboarding.last_settings_uri_opened.take() {
+                    open_uri = Some(uri);
+                }
+                if s.onboarding.test_replies_played > prev_replies {
+                    speak_test = true;
+                }
+                if matches!(action, OnboardingAction::ToggleHoldToTalkTest) {
+                    test_mic = Some(s.onboarding.ptt_testing);
+                }
+                sync_onboarding_to_app(&mut s);
+                finished = !was_onboarded && s.onboarding.onboarded;
+            }
+            if let Some((provider, account, secret)) = save_cred {
+                self.bus.push(UiCommand::SaveCredential {
+                    provider,
+                    account,
+                    secret,
+                });
+            }
+            if let Some(uri) = open_uri {
+                self.bus.push(UiCommand::OpenUri(uri));
+            }
+            if let Some(on) = test_mic {
+                self.bus.push(UiCommand::MicTest(on));
+            }
+            if speak_test {
+                self.bus.push(UiCommand::SpeakTest);
+            }
+            if finished {
+                self.bus.push(UiCommand::OnboardingFinished);
+            } else {
+                self.bus.push(UiCommand::SettingsChanged);
+            }
+            host.request_repaint();
+        }
     }
 
     impl HostHandler for OnboardingHandler {
@@ -2301,49 +2946,91 @@ mod desktop {
 
         fn on_event(&mut self, event: HostEvent, host: &HostHandle) {
             match event {
+                HostEvent::MouseMove(pt) => {
+                    let changed = self
+                        .scene
+                        .as_ref()
+                        .is_some_and(|sc| self.shared.borrow_mut().onboarding.on_mouse_move(pt.x, pt.y, sc));
+                    if changed {
+                        host.request_repaint();
+                    }
+                }
                 HostEvent::MouseDown {
                     pos,
                     button: MouseButton::Left,
                 } => {
                     let Some(action) = self.scene.as_ref().and_then(|sc| sc.hit_test(pos.x, pos.y)) else {
+                        if self.shared.borrow_mut().onboarding.focus_field(None) {
+                            host.request_repaint();
+                        }
                         return;
                     };
-                    let mut open_uri = None;
-                    let finished;
-                    let mut test_mic = None;
-                    let mut speak_test = false;
-                    {
+                    self.dispatch_onboarding_action(action, host);
+                }
+                HostEvent::CharInput(ch) => {
+                    let changed = self.shared.borrow_mut().onboarding.on_char(ch);
+                    if changed {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::KeyDown { vk, ctrl, shift, alt } => {
+                    let handled = {
+                        let mut s = self.shared.borrow_mut();
+                        if s.onboarding.shortcut_recorder.recording {
+                            s.onboarding.on_record_key(vk, ctrl, shift, alt, false)
+                        } else {
+                            match vk {
+                                VK_BACK => s.onboarding.on_backspace(),
+                                VK_DELETE => s.onboarding.on_delete(),
+                                _ => false,
+                            }
+                        }
+                    };
+                    if handled {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::ClipboardPaste(text) => {
+                    if self.shared.borrow_mut().onboarding.on_paste(&text) {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::SelectAll => {
+                    if self.shared.borrow_mut().onboarding.on_select_all() {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::TabFocus { reverse } => {
+                    if self.shared.borrow_mut().onboarding.on_tab(reverse) {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::ReturnPressed => {
+                    let (changed, finished) = {
                         let mut s = self.shared.borrow_mut();
                         let was_onboarded = s.onboarding.onboarded;
-                        let prev_replies = s.onboarding.test_replies_played;
-                        let _ = s.onboarding.dispatch(action.clone());
-                        if let Some(uri) = s.onboarding.last_settings_uri_opened.take() {
-                            open_uri = Some(uri);
-                        }
-                        if s.onboarding.test_replies_played > prev_replies {
-                            speak_test = true;
-                        }
-                        if matches!(action, OnboardingAction::ToggleHoldToTalkTest) {
-                            test_mic = Some(s.onboarding.ptt_testing);
-                        }
+                        let c = s.onboarding.on_return();
                         sync_onboarding_to_app(&mut s);
-                        finished = !was_onboarded && s.onboarding.onboarded;
-                    }
-                    if let Some(uri) = open_uri {
-                        self.bus.push(UiCommand::OpenUri(uri));
-                    }
-                    if let Some(on) = test_mic {
-                        self.bus.push(UiCommand::MicTest(on));
-                    }
-                    if speak_test {
-                        self.bus.push(UiCommand::SpeakTest);
-                    }
+                        (c, !was_onboarded && s.onboarding.onboarded)
+                    };
                     if finished {
                         self.bus.push(UiCommand::OnboardingFinished);
-                    } else {
+                    } else if changed {
                         self.bus.push(UiCommand::SettingsChanged);
                     }
-                    host.request_repaint();
+                    if changed || finished {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::Escape => {
+                    let cancelled = self
+                        .shared
+                        .borrow_mut()
+                        .onboarding
+                        .on_record_key(VK_ESCAPE, false, false, false, false);
+                    if cancelled {
+                        host.request_repaint();
+                    }
                 }
                 HostEvent::CloseRequested => {
                     self.bus.push(UiCommand::Close(Surface::Onboarding));
@@ -2367,6 +3054,55 @@ mod desktop {
                 layout: SettingsLayout::default(),
             }
         }
+
+        fn process_effects(&self, effects: &[SettingsEffect], host: &HostHandle) {
+            let mut cmds = Vec::new();
+            let changed;
+            {
+                let mut s = self.shared.borrow_mut();
+                for eff in effects {
+                    match eff {
+                        SettingsEffect::UpdateWindowsRunRegistry { enabled } => {
+                            let exe = s.exe.clone();
+                            let res = if *enabled {
+                                startup::enable_launch_at_signin(&exe)
+                            } else {
+                                startup::disable_launch_at_signin()
+                            };
+                            s.settings.launch_note = res.err();
+                        }
+                        SettingsEffect::CopyDiagnosticReport => {
+                            let log_path = s.brain_log_path();
+                            let home = std::env::var("USERPROFILE").unwrap_or_default();
+                            let perms = Permissions::new(true, true, MicrophoneGrant::Allowed);
+                            let report = s.app.diagnostic_report(
+                                APP_VERSION,
+                                "Windows",
+                                "Windows PC",
+                                perms,
+                                Some(&log_path),
+                                &home,
+                            );
+                            let _ = host.write_clipboard(&report);
+                        }
+                        other => {
+                            if let Some(cmd) = desktop_model::settings_command(other) {
+                                cmds.push(cmd);
+                            }
+                        }
+                    }
+                }
+                let view = s.settings.clone();
+                changed = desktop_model::apply_settings(&mut s.app, &view);
+                s.sync_projections();
+            }
+            if changed {
+                self.bus.push(UiCommand::SettingsChanged);
+            }
+            for cmd in cmds {
+                self.bus.push(cmd);
+            }
+        }
     }
 
     impl HostHandler for SettingsHandler {
@@ -2383,58 +3119,50 @@ mod desktop {
 
         fn on_event(&mut self, event: HostEvent, host: &HostHandle) {
             match event {
+                HostEvent::MouseMove(pt) => {
+                    let changed = self
+                        .shared
+                        .borrow_mut()
+                        .settings
+                        .on_mouse_move(pt.x, pt.y, &self.layout);
+                    if changed {
+                        host.request_repaint();
+                    }
+                }
                 HostEvent::MouseDown {
                     pos,
                     button: MouseButton::Left,
                 } => {
-                    let Some(id) = self.layout.hit_test(pos.x, pos.y).map(str::to_string) else {
-                        return;
-                    };
-                    let mut cmds = Vec::new();
-                    let mut changed = false;
+                    let hit_id = self.layout.hit_test(pos.x, pos.y).map(str::to_string);
+                    let mut effects = self
+                        .shared
+                        .borrow_mut()
+                        .settings
+                        .on_mouse_down(pos.x, pos.y, &self.layout);
+                    if effects.is_empty()
+                        && let Some(id) = hit_id.as_deref()
                     {
-                        let mut s = self.shared.borrow_mut();
-                        if let Some(action) = desktop_model::settings_action(&id, &s.settings) {
-                            let effects = s.settings.apply(action);
-                            for eff in &effects {
-                                match eff {
-                                    SettingsEffect::UpdateWindowsRunRegistry { enabled } => {
-                                        let exe = s.exe.clone();
-                                        let res = if *enabled {
-                                            startup::enable_launch_at_signin(&exe)
-                                        } else {
-                                            startup::disable_launch_at_signin()
-                                        };
-                                        s.settings.launch_note = res.err();
-                                    }
-                                    SettingsEffect::CopyDiagnosticReport => {
-                                        let summary = format!(
-                                            "Freefall {} (provider={}, mode={})",
-                                            env!("CARGO_PKG_VERSION"),
-                                            s.app.settings.provider,
-                                            s.app.effective_mode().as_str()
-                                        );
-                                        let _ = host.write_clipboard(&summary);
-                                    }
-                                    other => {
-                                        if let Some(cmd) = desktop_model::settings_command(other) {
-                                            cmds.push(cmd);
-                                        }
-                                    }
-                                }
-                            }
-                            let view = s.settings.clone();
-                            changed = desktop_model::apply_settings(&mut s.app, &view);
-                            s.sync_projections();
+                        let action = {
+                            let s = self.shared.borrow();
+                            desktop_model::settings_action(id, &s.settings)
+                        };
+                        if let Some(act) = action {
+                            effects = self.shared.borrow_mut().settings.apply(act);
                         }
                     }
-                    if changed {
-                        self.bus.push(UiCommand::SettingsChanged);
-                    }
-                    for cmd in cmds {
-                        self.bus.push(cmd);
-                    }
+                    self.process_effects(&effects, host);
                     host.request_repaint();
+                }
+                HostEvent::MouseUp {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let was_dragging = self.shared.borrow().settings.dragging_slider.is_some();
+                    self.shared.borrow_mut().settings.on_mouse_up();
+                    if was_dragging {
+                        self.process_effects(&[], host);
+                        host.request_repaint();
+                    }
                 }
                 HostEvent::MouseWheel { delta_y, .. } => {
                     let mut s = self.shared.borrow_mut();
@@ -2443,7 +3171,67 @@ mod desktop {
                     let _ = s.settings.apply(SettingsAction::SetScrollOffset(next));
                     host.request_repaint();
                 }
-                HostEvent::Escape | HostEvent::CloseRequested => {
+                HostEvent::CharInput(ch) => {
+                    if self.shared.borrow_mut().settings.on_char(ch) {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::KeyDown { vk, ctrl, shift, alt } => {
+                    let recording = self.shared.borrow().settings.recorder.recording.is_some();
+                    if recording {
+                        let effects = self
+                            .shared
+                            .borrow_mut()
+                            .settings
+                            .on_record_key(vk, ctrl, shift, alt, false);
+                        self.process_effects(&effects, host);
+                        host.request_repaint();
+                    } else {
+                        let changed = match vk {
+                            VK_BACK => self.shared.borrow_mut().settings.on_backspace(),
+                            VK_DELETE => self.shared.borrow_mut().settings.on_delete(),
+                            _ => false,
+                        };
+                        if changed {
+                            host.request_repaint();
+                        }
+                    }
+                }
+                HostEvent::ClipboardPaste(text) => {
+                    if self.shared.borrow_mut().settings.on_paste(&text) {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::SelectAll => {
+                    if self.shared.borrow_mut().settings.on_select_all() {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::TabFocus { reverse } => {
+                    if self.shared.borrow_mut().settings.on_tab(reverse) {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::ReturnPressed => {
+                    let effects = self.shared.borrow_mut().settings.on_return();
+                    self.process_effects(&effects, host);
+                    host.request_repaint();
+                }
+                HostEvent::Escape => {
+                    let recording = self.shared.borrow().settings.recorder.recording.is_some();
+                    if recording {
+                        let effects = self
+                            .shared
+                            .borrow_mut()
+                            .settings
+                            .on_record_key(VK_ESCAPE, false, false, false, false);
+                        self.process_effects(&effects, host);
+                        host.request_repaint();
+                    } else {
+                        self.bus.push(UiCommand::Close(Surface::Settings));
+                    }
+                }
+                HostEvent::CloseRequested => {
                     self.bus.push(UiCommand::Close(Surface::Settings));
                 }
                 _ => {}
@@ -2455,6 +3243,7 @@ mod desktop {
         shared: Rc<RefCell<SharedUi>>,
         bus: CommandBus,
         layout: HistoryLayout,
+        interaction: HistoryViewInteraction,
     }
 
     impl HistoryHandler {
@@ -2463,6 +3252,7 @@ mod desktop {
                 shared,
                 bus,
                 layout: HistoryLayout::default(),
+                interaction: HistoryViewInteraction::default(),
             }
         }
     }
@@ -2474,21 +3264,42 @@ mod desktop {
                 ThemeMode::Dark => history::ThemeMode::Dark,
             };
             let state = self.shared.borrow().history.clone();
-            let (img, layout) = history::render_history_rgba(&state, h_theme);
+            let (img, layout) = history::render_history_rgba_interactive(&state, &self.interaction, h_theme);
             self.layout = layout;
             Canvas::from_rgba(img.width, img.height, 1.0, img.pixels).unwrap_or_else(|| Canvas::new(780.0, 520.0, 1.0))
         }
 
         fn on_event(&mut self, event: HostEvent, host: &HostHandle) {
             match event {
+                HostEvent::MouseMove(pt) => {
+                    if self.interaction.on_mouse_move(pt.x, pt.y, &self.layout) {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::MouseWheel { pos, delta_y } => {
+                    if self.interaction.on_mouse_wheel(pos.x, pos.y, delta_y, &self.layout) {
+                        host.request_repaint();
+                    }
+                }
                 HostEvent::MouseDown {
                     pos,
                     button: MouseButton::Left,
                 } => {
                     let Some(id) = self.layout.hit_test(pos.x, pos.y).map(str::to_string) else {
+                        if self.interaction.focus_search(false) {
+                            host.request_repaint();
+                        }
                         return;
                     };
+                    if id == "history:search" {
+                        if self.interaction.focus_search(true) {
+                            host.request_repaint();
+                        }
+                        return;
+                    }
+                    let _ = self.interaction.focus_search(false);
                     let action = if let Some(task_id) = id.strip_prefix("history:task:") {
+                        self.interaction.reset_detail_scroll();
                         Some(HistoryAction::SelectTask(task_id.to_string()))
                     } else if id == "history:replay_dry_run" {
                         Some(HistoryAction::ReplaySelectedInDryRun)
@@ -2513,17 +3324,32 @@ mod desktop {
                 }
                 HostEvent::CharInput(ch) => {
                     let mut s = self.shared.borrow_mut();
-                    let mut q = s.history.query.clone();
-                    q.push(ch);
-                    let _ = s.history.apply(HistoryAction::SetQuery(q));
-                    host.request_repaint();
+                    if self.interaction.on_char(&mut s.history, ch) {
+                        host.request_repaint();
+                    }
                 }
-                HostEvent::KeyDown { vk: VK_BACK, .. } => {
+                HostEvent::ClipboardPaste(text) => {
                     let mut s = self.shared.borrow_mut();
-                    let mut q = s.history.query.clone();
-                    q.pop();
-                    let _ = s.history.apply(HistoryAction::SetQuery(q));
-                    host.request_repaint();
+                    if self.interaction.on_paste(&mut s.history, &text) {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::SelectAll => {
+                    let s = self.shared.borrow();
+                    if self.interaction.on_select_all(&s.history) {
+                        host.request_repaint();
+                    }
+                }
+                HostEvent::KeyDown { vk, .. } => {
+                    let mut s = self.shared.borrow_mut();
+                    let changed = match vk {
+                        VK_BACK => self.interaction.on_backspace(&mut s.history),
+                        VK_DELETE => self.interaction.on_delete(&mut s.history),
+                        _ => false,
+                    };
+                    if changed {
+                        host.request_repaint();
+                    }
                 }
                 HostEvent::Escape | HostEvent::CloseRequested => {
                     self.bus.push(UiCommand::Close(Surface::History));
@@ -2537,6 +3363,7 @@ mod desktop {
         shared: Rc<RefCell<SharedUi>>,
         bus: CommandBus,
         hover: Option<Point>,
+        hovered_action: Option<DisclosureAction>,
         layout: Option<DisclosureLayout>,
     }
 
@@ -2546,6 +3373,7 @@ mod desktop {
                 shared,
                 bus,
                 hover: None,
+                hovered_action: None,
                 layout: None,
             }
         }
@@ -2563,7 +3391,11 @@ mod desktop {
             match event {
                 HostEvent::MouseMove(pt) => {
                     self.hover = Some(pt);
-                    host.request_repaint();
+                    let next = self.layout.as_ref().and_then(|l| l.hit_test(pt));
+                    if next != self.hovered_action {
+                        self.hovered_action = next;
+                        host.request_repaint();
+                    }
                 }
                 HostEvent::MouseDown {
                     pos,
@@ -2607,6 +3439,35 @@ mod desktop {
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    fn wire_ink_to_overlay(ink: &InkDraw, now: f64) -> Option<Ink> {
+        let shape = match ink.shape {
+            WireInkShape::Circle => InkShape::Circle,
+            WireInkShape::Rect => InkShape::Rect,
+            WireInkShape::Arrow => InkShape::Arrow,
+            WireInkShape::Line => InkShape::Highlight,
+            WireInkShape::Text => InkShape::Text,
+            WireInkShape::Clear => return None,
+        };
+        let get_f64 = |k: &str| ink.params.get(k).and_then(|v| v.as_f64());
+        let x = get_f64("x").or_else(|| get_f64("cx")).unwrap_or(0.0);
+        let y = get_f64("y").or_else(|| get_f64("cy")).unwrap_or(0.0);
+        let w = get_f64("w")
+            .or_else(|| get_f64("width"))
+            .or_else(|| get_f64("r").map(|r| r * 2.0))
+            .unwrap_or(48.0);
+        let h = get_f64("h")
+            .or_else(|| get_f64("height"))
+            .or_else(|| get_f64("r").map(|r| r * 2.0))
+            .unwrap_or(48.0);
+        let rect = overlay::Rect::new(x, y, w.max(8.0), h.max(8.0));
+        let ttl_s = ink.ttl_ms.map(|ms| (ms as f64) / 1000.0);
+        let mut item = Ink::new(shape, rect, overlay::Rgba::hex(0x3D6B40, 0.92), now, ttl_s);
+        if let Some(text) = ink.params.get("text").and_then(|v| v.as_str()) {
+            item.text = Some(text.to_string());
+        }
+        Some(item)
+    }
 
     fn build_onboarding_state(app: &AppState) -> OnboardingState {
         let accepted = app
@@ -2673,6 +3534,20 @@ mod desktop {
         }
         let verb = HSTRING::from("open");
         let target = HSTRING::from(uri);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(target.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: valid NUL-terminated HSTRING buffers live across ShellExecuteExW.
+        let _ = unsafe { ShellExecuteExW(&mut info) };
+    }
+
+    fn open_shell_path(path: &Path) {
+        let target = HSTRING::from(path.as_os_str());
+        let verb = HSTRING::from("open");
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             lpVerb: PCWSTR(verb.as_ptr()),

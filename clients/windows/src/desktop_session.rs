@@ -331,6 +331,11 @@ impl DesktopSession {
             .map_err(|_| "desktop session worker has stopped".to_string())
     }
 
+    /// Clone a lightweight command sender for background audio/input callbacks.
+    pub fn sender_handle(&self) -> Sender<SessionCommand> {
+        self.cmd_tx.clone()
+    }
+
     /// Pop one pending UI event if available (non-blocking).
     pub fn try_recv(&self) -> Option<SessionUiEvent> {
         self.event_rx.try_recv().ok()
