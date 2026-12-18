@@ -835,10 +835,23 @@ pub fn create_private_dir(dir: &Path) -> Result<(), String> {
             .create(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        tighten_windows_private_dir(dir)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
     }
+}
+
+/// Apply a protected owner-only Windows DACL (current user, `SYSTEM`,
+/// `Administrators`, inheritance disabled) matching Python `_win32.set_private_dacl`.
+#[cfg(windows)]
+pub fn tighten_windows_private_dir(dir: &Path) -> Result<(), String> {
+    freefall_client_core::consent::set_windows_private_dacl(dir)
+        .map_err(|e| format!("cannot set protected private DACL on {}: {e}", dir.display()))
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);

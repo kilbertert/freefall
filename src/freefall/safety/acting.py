@@ -30,6 +30,8 @@ try:
 except ImportError:  # macOS and Linux: fcntl.flock above
     msvcrt = None
 
+from .. import _win32
+
 FILE_NAME = "acting.lock"
 MESSAGE = (
     "Another Freefall agent is acting on this computer. Stop it first (Esc twice, or Stop in the app), then try again."
@@ -84,7 +86,7 @@ def acting() -> Iterator[None]:
     holds it, LockUnavailable if the lock file cannot be opened."""
     path = lock_path()
     try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _win32.mkdir_private(path.parent)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as exc:
         raise LockUnavailable(exc) from None

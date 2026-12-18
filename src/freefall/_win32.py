@@ -569,6 +569,32 @@ def ensure_private_dir(path: Path, *, tighten_readonly: bool = False) -> None:
             raise PermissionError(f"{path} must be private (owner-only Windows ACL)")
 
 
+def mkdir_private(path: Path) -> None:
+    """Create ``path`` (and any missing parents) with owner-only permissions.
+
+    On Windows, every newly created directory in the chain receives a protected
+    owner-only DACL via :func:`set_private_dacl` so parent directories such as
+    ``~/.freefall`` never inherit non-owner write ACEs before the brain starts.
+    """
+    if sys.platform != "win32":
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        try:
+            d.mkdir(exist_ok=False)
+        except FileExistsError:
+            continue
+        set_private_dacl(d)
+
+
 # ------------------------------------------------------------------ Credential Manager & Locale
 def credential_exists(target: str) -> bool | None:
     """Check whether a Windows Credential Manager generic item exists.

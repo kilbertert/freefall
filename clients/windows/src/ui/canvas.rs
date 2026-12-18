@@ -1032,11 +1032,19 @@ impl Canvas {
     pub fn to_bgra_premultiplied(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.pixels.len()];
         for (src, dst) in self.pixels.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-            let a = src[3] as u16;
-            dst[0] = ((src[2] as u16 * a + 127) / 255) as u8; // B
-            dst[1] = ((src[1] as u16 * a + 127) / 255) as u8; // G
-            dst[2] = ((src[0] as u16 * a + 127) / 255) as u8; // R
-            dst[3] = src[3]; // A
+            let a = src[3];
+            if a == 255 {
+                dst[0] = src[2]; // B
+                dst[1] = src[1]; // G
+                dst[2] = src[0]; // R
+                dst[3] = 255; // A
+            } else if a != 0 {
+                let a16 = a as u16;
+                dst[0] = ((src[2] as u16 * a16 + 127) / 255) as u8;
+                dst[1] = ((src[1] as u16 * a16 + 127) / 255) as u8;
+                dst[2] = ((src[0] as u16 * a16 + 127) / 255) as u8;
+                dst[3] = a;
+            }
         }
         out
     }

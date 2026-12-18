@@ -167,10 +167,126 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(dir)?;
+        set_windows_private_dacl(dir)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         std::fs::create_dir_all(dir)
     }
+}
+
+/// Apply a protected owner-only Windows DACL granting full control ONLY to the
+/// current process user SID, `SYSTEM` (`S-1-5-18`), and `Administrators`
+/// (`S-1-5-32-544`), atomically wiping all inherited and pre-existing explicit
+/// ACEs (including `OWNER RIGHTS` `S-1-3-4` or `Everyone`).
+#[cfg(windows)]
+pub fn set_windows_private_dacl(dir: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const DACL_PROTECTED_INFO: u32 = 0x8000_0004;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(file_name: *const u16, sec_info: u32, sd: *mut c_void) -> i32;
+    }
+
+    // SAFETY: Standard Win32 security API calls with checked buffers and cleanup on all paths.
+    unsafe {
+        let mut token: *mut c_void = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let sid_str = (|| -> std::io::Result<String> {
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut needed);
+            if needed == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let tu = &*(buf.as_ptr().cast::<TokenUser>());
+            let mut sid_w: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(tu.user.sid, &mut sid_w) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut len = 0usize;
+            while *sid_w.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_w, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = LocalFree(sid_w.cast::<c_void>());
+            Ok(s)
+        })();
+        let _ = CloseHandle(token);
+        let sid = sid_str?;
+
+        let sddl: Vec<u16> = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0")
+            .encode_utf16()
+            .collect();
+        let mut sd: *mut c_void = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let path_w: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = SetFileSecurityW(path_w.as_ptr(), DACL_PROTECTED_INFO, sd);
+        let err = if ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        let _ = LocalFree(sd);
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// The question on stderr, the answer from stdin; None when stdin is not a

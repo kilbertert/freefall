@@ -43,6 +43,24 @@ def test_cli_then_brain_works_on_a_fresh_home(home):
     assert socket_path(8765) == home / ".freefall" / endpoint
 
 
+def test_acting_lock_and_app_notes_keep_data_dir_private_for_brain(home, monkeypatch):
+    from freefall.app_notes import AppNotes
+    from freefall.safety import acting as acting_mod
+
+    monkeypatch.setattr(acting_mod, "lock_path", lambda: home / ".freefall" / acting_mod.FILE_NAME)
+    with acting_mod.acting():
+        pass
+    if sys.platform == "win32":
+        assert _win32.is_private_path(home / ".freefall")
+    else:
+        assert mode(home / ".freefall") == 0o700
+
+    store = AppNotes(home / ".freefall" / "app-notes.json")
+    store.add("Notepad", "keep it short")
+    endpoint = "control-8765.json" if sys.platform == "win32" else "control-8765.sock"
+    assert socket_path(8765) == home / ".freefall" / endpoint
+
+
 def test_brain_tightens_a_dir_others_could_only_read(home):
     folder = home / ".freefall"
     if sys.platform == "win32":

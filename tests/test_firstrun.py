@@ -234,6 +234,30 @@ def test_brain_exits_when_the_app_closes_its_stdin(monkeypatch):
     assert fired.wait(2)
 
 
+def test_exit_with_app_prefers_unbuffered_raw_stdin(monkeypatch):
+    import io
+    import os
+    import signal
+    import sys
+    import threading
+
+    fired = threading.Event()
+    monkeypatch.setattr(os, "kill", lambda pid, sig: fired.set() if sig == signal.SIGTERM else None)
+    r, w = os.pipe()
+    raw = os.fdopen(r, "rb", buffering=0)
+    buffered = io.BufferedReader(raw)
+
+    class _FakeStdin:
+        buffer = buffered
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin())
+    exit_with_app()
+    assert not fired.wait(0.2)
+    os.close(w)
+    assert fired.wait(2)
+    raw.close()
+
+
 def test_serve_parser_accepts_provider_flags():
     args = build_parser().parse_args(["serve", "--port", "9999", "--provider", "fake:demo", "--decider", "local"])
     assert args.port == 9999 and args.provider == "fake:demo"
