@@ -144,7 +144,10 @@ fn focus_window_with_fallback(target: TargetBinding, last_hwnd: Option<isize>) -
             ..Default::default()
         };
         let (focus_caret, active) = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            ([gui.hwndFocus.0 as isize, gui.hwndCaret.0 as isize], gui.hwndActive.0 as isize)
+            (
+                [gui.hwndFocus.0 as isize, gui.hwndCaret.0 as isize],
+                gui.hwndActive.0 as isize,
+            )
         } else {
             ([0; 2], 0)
         };

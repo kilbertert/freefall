@@ -28,9 +28,9 @@ use freefall_client_core::protocol::{
     DrawEvent, ErrorEvent, InkDraw, InkShape, InputTextAppend, LabelUpdated, LiveState, LiveTranscript, Mode, Point,
     SafetyEvent, Say, TaskOrigin, TaskUpdated,
 };
-use freefall_client_core::serde_json::{Map, Value, json};
 use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::safety::{Decision, PointerTolerance, UserEvent, UserEventKind};
+use freefall_client_core::serde_json::{Map, Value, json};
 use freefall_client_core::session::{Client, ClientConfig, ConfirmDecision, ConfirmHandler, SessionObserver};
 use freefall_client_core::transport::WsTransport;
 
@@ -1259,14 +1259,13 @@ fn json_map(v: Value) -> Map<String, Value> {
 /// so Popover displays `answer "..."` cards and the overlay renders draw shapes.
 pub fn ui_events_for_completed_draw_line(line: &str) -> Vec<SessionUiEvent> {
     let trimmed = line.trim();
-    let candidate = if trimmed.len() > 4
-        && trimmed[..3].eq_ignore_ascii_case("ink")
-        && trimmed.as_bytes()[3].is_ascii_whitespace()
-    {
-        trimmed[3..].trim_start()
-    } else {
-        trimmed
-    };
+    let candidate =
+        if trimmed.len() > 4 && trimmed[..3].eq_ignore_ascii_case("ink") && trimmed.as_bytes()[3].is_ascii_whitespace()
+        {
+            trimmed[3..].trim_start()
+        } else {
+            trimmed
+        };
     let mut out = Vec::new();
     match crate::draw::parse_draw_line(candidate, None, None) {
         Some(crate::draw::DrawParseOutcome::Command(crate::draw::DrawCommand::Clear)) => {

@@ -7285,8 +7285,10 @@ mod picker_click_tests {
 
     #[test]
     fn clicking_provider_picker_cycles_to_gemini_and_syncs_key_account() {
-        let mut s = SettingsState::default();
-        s.pane = SettingsPane::Models;
+        let mut s = SettingsState {
+            pane: SettingsPane::Models,
+            ..Default::default()
+        };
         assert_eq!(s.provider, "OpenAI");
         assert_eq!(s.key_account, "OPENAI_API_KEY");
 
@@ -7314,8 +7316,10 @@ mod picker_click_tests {
 
     #[test]
     fn clicking_key_account_and_voice_pickers_cycles_cleanly() {
-        let mut s = SettingsState::default();
-        s.pane = SettingsPane::Models;
+        let mut s = SettingsState {
+            pane: SettingsPane::Models,
+            ..Default::default()
+        };
         let (_img, layout) = render_settings_rgba(&s, ThemeMode::Dark);
         let acct_hit = layout
             .hit_regions
