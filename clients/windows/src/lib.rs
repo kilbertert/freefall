@@ -23,6 +23,7 @@
 pub mod audio;
 pub mod background;
 pub mod brain;
+pub mod desktop_session;
 pub mod draw;
 pub mod exec;
 pub mod frame;
