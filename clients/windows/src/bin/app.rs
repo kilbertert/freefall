@@ -808,6 +808,8 @@ mod desktop_model {
         /// Second launch or tray "Open Freefall": onboarding until onboarded.
         Reopen,
         Open(Surface),
+        OpenSettingsPane(SettingsPane),
+        OpenHistoryTask(String),
         Close(Surface),
         SelectMode(InputMode),
         Ask {
@@ -854,6 +856,8 @@ mod desktop_model {
                 Self::OpenCommandBox => f.write_str("OpenCommandBox"),
                 Self::Reopen => f.write_str("Reopen"),
                 Self::Open(s) => f.debug_tuple("Open").field(s).finish(),
+                Self::OpenSettingsPane(p) => f.debug_tuple("OpenSettingsPane").field(p).finish(),
+                Self::OpenHistoryTask(id) => f.debug_tuple("OpenHistoryTask").field(id).finish(),
                 Self::Close(s) => f.debug_tuple("Close").field(s).finish(),
                 Self::SelectMode(m) => f.debug_tuple("SelectMode").field(m).finish(),
                 Self::Ask { text, replay } => f
@@ -1289,8 +1293,10 @@ mod desktop_model {
             PopoverAction::OpenSettings | PopoverAction::AcceptModelOffer | PopoverAction::OpenOtherModels => {
                 UiCommand::Open(Surface::Settings)
             }
-            PopoverAction::ChangeShortcut => UiCommand::Open(Surface::Settings),
-            PopoverAction::OpenHistory | PopoverAction::SelectRecentTask(_) => UiCommand::Open(Surface::History),
+            PopoverAction::ChangeShortcut => UiCommand::OpenSettingsPane(SettingsPane::Shortcuts),
+            PopoverAction::RequestDriveConsent => UiCommand::OpenSettingsPane(SettingsPane::Safety),
+            PopoverAction::OpenHistory => UiCommand::Open(Surface::History),
+            PopoverAction::SelectRecentTask(id) => UiCommand::OpenHistoryTask(id.clone()),
             PopoverAction::RetryBrain => UiCommand::RestartBrain,
             PopoverAction::ToggleLive => UiCommand::ToggleLive,
             PopoverAction::ToggleMic => UiCommand::ToggleMic,
@@ -1969,6 +1975,9 @@ mod desktop {
                             {
                                 if let Some(ov) = &self.overlay {
                                     item.rect = ov.physical_rect_to_logical(item.rect);
+                                    if let Some(end) = item.end {
+                                        item.end = Some(ov.physical_to_logical(end.x, end.y));
+                                    }
                                 }
                                 if let Ok(mut b) = self.buddy_model.lock() {
                                     b.draw_ink(item);
@@ -2082,6 +2091,16 @@ mod desktop {
                     }
                 }
                 UiCommand::Open(surface) => self.open_surface(surface),
+                UiCommand::OpenSettingsPane(pane) => {
+                    self.shared.borrow_mut().settings.pane = pane;
+                    self.open_surface(Surface::Settings);
+                    self.repaint_open_windows();
+                }
+                UiCommand::OpenHistoryTask(task_id) => {
+                    self.shared.borrow_mut().history.selection = Some(task_id);
+                    self.open_surface(Surface::History);
+                    self.repaint_open_windows();
+                }
                 UiCommand::Close(surface) => self.close_surface(surface),
                 UiCommand::SelectMode(mode) => {
                     let proto_mode = desktop_model::protocol_mode(mode);
@@ -2817,6 +2836,11 @@ mod desktop {
                             _ => {}
                         }
                         self.shared.borrow_mut().popover.apply_local(&action);
+                        if let Some(layout) = &self.layout {
+                            let s = self.shared.borrow();
+                            let (cx, cy, ch) = layout.ask_caret_dip(&s.popover);
+                            host.set_ime_cursor(cx, cy, ch);
+                        }
                         if let Some(cmd) = desktop_model::popover_command(&action) {
                             self.bus.push(cmd);
                         }
@@ -2830,21 +2854,64 @@ mod desktop {
                     }
                 }
                 HostEvent::CharInput(ch) => {
-                    let mut s = self.shared.borrow_mut();
-                    s.popover.ask_focused = true;
-                    s.popover.ask_input.insert_char(ch);
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        s.popover.ask_focused = true;
+                        s.popover.ask_input.set_ime_preedit(None);
+                        s.popover.ask_input.insert_char(ch);
+                    }
+                    if let Some(layout) = &self.layout {
+                        let s = self.shared.borrow();
+                        let (cx, cy, ch) = layout.ask_caret_dip(&s.popover);
+                        host.set_ime_cursor(cx, cy, ch);
+                    }
                     host.request_repaint();
                 }
-                HostEvent::KeyDown { vk, shift, .. } => {
-                    let mut s = self.shared.borrow_mut();
-                    match vk {
-                        VK_BACK => s.popover.ask_input.backspace(),
-                        VK_DELETE => s.popover.ask_input.delete_forward(),
-                        VK_LEFT => s.popover.ask_input.move_left(shift),
-                        VK_RIGHT => s.popover.ask_input.move_right(shift),
-                        VK_HOME => s.popover.ask_input.move_home(shift),
-                        VK_END => s.popover.ask_input.move_end(shift),
-                        _ => return,
+                HostEvent::ImeStart => {
+                    if let Some(layout) = &self.layout {
+                        let mut s = self.shared.borrow_mut();
+                        s.popover.ask_focused = true;
+                        let (cx, cy, ch) = layout.ask_caret_dip(&s.popover);
+                        host.set_ime_cursor(cx, cy, ch);
+                    }
+                }
+                HostEvent::ImeComposition(preedit) => {
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        s.popover.ask_focused = true;
+                        s.popover.ask_input.set_ime_preedit(preedit);
+                    }
+                    if let Some(layout) = &self.layout {
+                        let s = self.shared.borrow();
+                        let (cx, cy, ch) = layout.ask_caret_dip(&s.popover);
+                        host.set_ime_cursor(cx, cy, ch);
+                    }
+                    host.request_repaint();
+                }
+                HostEvent::ImeEnd => {
+                    self.shared.borrow_mut().popover.ask_input.set_ime_preedit(None);
+                    host.request_repaint();
+                }
+                HostEvent::KeyDown { vk, ctrl, shift, .. } => {
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        match vk {
+                            VK_BACK if ctrl => s.popover.ask_input.delete_word_backward(),
+                            VK_BACK => s.popover.ask_input.backspace(),
+                            VK_DELETE => s.popover.ask_input.delete_forward(),
+                            VK_LEFT if ctrl => s.popover.ask_input.move_word_left(shift),
+                            VK_LEFT => s.popover.ask_input.move_left(shift),
+                            VK_RIGHT if ctrl => s.popover.ask_input.move_word_right(shift),
+                            VK_RIGHT => s.popover.ask_input.move_right(shift),
+                            VK_HOME => s.popover.ask_input.move_home(shift),
+                            VK_END => s.popover.ask_input.move_end(shift),
+                            _ => return,
+                        }
+                    }
+                    if let Some(layout) = &self.layout {
+                        let s = self.shared.borrow();
+                        let (cx, cy, ch) = layout.ask_caret_dip(&s.popover);
+                        host.set_ime_cursor(cx, cy, ch);
                     }
                     host.request_repaint();
                 }
@@ -2900,7 +2967,17 @@ mod desktop {
                         host.request_repaint();
                     }
                 }
-                HostEvent::Escape | HostEvent::FocusLost | HostEvent::CloseRequested => {
+                HostEvent::FocusLost => {
+                    let keep_open = {
+                        let s = self.shared.borrow();
+                        s.popover.current.is_some()
+                            || s.popover.label == freefall_windows::ui::theme::BuddyState::Waiting
+                    };
+                    if !keep_open {
+                        self.bus.push(UiCommand::Close(Surface::Popover));
+                    }
+                }
+                HostEvent::Escape | HostEvent::CloseRequested => {
                     self.bus.push(UiCommand::Close(Surface::Popover));
                 }
                 _ => {}
@@ -2980,17 +3057,19 @@ mod desktop {
     }
 
     impl HostHandler for OnboardingHandler {
-        fn render(&mut self, theme: ThemeMode, _dpi_scale: f32) -> Canvas {
+        fn render(&mut self, theme: ThemeMode, dpi_scale: f32) -> Canvas {
             let ob_theme = match theme {
                 ThemeMode::Light => onboarding::ThemeMode::Light,
                 ThemeMode::Dark => onboarding::ThemeMode::Dark,
             };
             let state = self.shared.borrow().onboarding.clone();
             let scene = onboarding::layout_onboarding(&state, ob_theme);
-            let rgba = onboarding::render_onboarding_rgba(&state, ob_theme);
+            let scale = dpi_scale.clamp(1.0, 4.0);
+            let (w, h, rgba) = onboarding::render_onboarding_rgba_scaled(&state, ob_theme, scale);
             self.scene = Some(scene);
-            Canvas::from_rgba(onboarding::WINDOW_WIDTH, onboarding::WINDOW_HEIGHT, 1.0, rgba)
-                .unwrap_or_else(|| Canvas::new(onboarding::WINDOW_WIDTH as f32, onboarding::WINDOW_HEIGHT as f32, 1.0))
+            Canvas::from_rgba(w, h, scale, rgba).unwrap_or_else(|| {
+                Canvas::new(onboarding::WINDOW_WIDTH as f32, onboarding::WINDOW_HEIGHT as f32, scale)
+            })
         }
 
         fn on_event(&mut self, event: HostEvent, host: &HostHandle) {
@@ -3155,15 +3234,17 @@ mod desktop {
     }
 
     impl HostHandler for SettingsHandler {
-        fn render(&mut self, theme: ThemeMode, _dpi_scale: f32) -> Canvas {
+        fn render(&mut self, theme: ThemeMode, dpi_scale: f32) -> Canvas {
             let s_theme = match theme {
                 ThemeMode::Light => settings::ThemeMode::Light,
                 ThemeMode::Dark => settings::ThemeMode::Dark,
             };
+            let scale = dpi_scale.clamp(1.0, 4.0);
             let state = self.shared.borrow().settings.clone();
-            let (img, layout) = settings::render_settings_rgba(&state, s_theme);
+            let (img, layout) = settings::render_settings_rgba_scaled(&state, s_theme, scale);
             self.layout = layout;
-            Canvas::from_rgba(img.width, img.height, 1.0, img.pixels).unwrap_or_else(|| Canvas::new(700.0, 520.0, 1.0))
+            Canvas::from_rgba(img.width, img.height, scale, img.pixels)
+                .unwrap_or_else(|| Canvas::new(700.0, 520.0, scale))
         }
 
         fn on_event(&mut self, event: HostEvent, host: &HostHandle) {
@@ -3307,15 +3388,17 @@ mod desktop {
     }
 
     impl HostHandler for HistoryHandler {
-        fn render(&mut self, theme: ThemeMode, _dpi_scale: f32) -> Canvas {
+        fn render(&mut self, theme: ThemeMode, dpi_scale: f32) -> Canvas {
             let h_theme = match theme {
                 ThemeMode::Light => history::ThemeMode::Light,
                 ThemeMode::Dark => history::ThemeMode::Dark,
             };
+            let scale = dpi_scale.clamp(1.0, 4.0);
             let state = self.shared.borrow().history.clone();
-            let (img, layout) = history::render_history_rgba_interactive(&state, &self.interaction, h_theme);
+            let (img, layout) = history::render_history_rgba_scaled(&state, &self.interaction, h_theme, scale);
             self.layout = layout;
-            Canvas::from_rgba(img.width, img.height, 1.0, img.pixels).unwrap_or_else(|| Canvas::new(780.0, 520.0, 1.0))
+            Canvas::from_rgba(img.width, img.height, scale, img.pixels)
+                .unwrap_or_else(|| Canvas::new(780.0, 520.0, scale))
         }
 
         fn on_event(&mut self, event: HostEvent, host: &HostHandle) {
@@ -3503,17 +3586,26 @@ mod desktop {
     // -----------------------------------------------------------------------
 
     fn wire_ink_to_overlay(ink: &InkDraw, now: f64) -> Option<Ink> {
+        let is_highlight = ink.params.get("highlight").and_then(|v| v.as_bool()).unwrap_or(false);
+        let step_num = ink.params.get("step").and_then(|v| v.as_u64());
+        let kind = ink.params.get("kind").and_then(|v| v.as_str());
         let shape = match ink.shape {
             WireInkShape::Circle => InkShape::Circle,
+            WireInkShape::Rect if is_highlight => InkShape::Highlight,
             WireInkShape::Rect => InkShape::Rect,
             WireInkShape::Arrow => InkShape::Arrow,
             WireInkShape::Line => InkShape::Highlight,
+            WireInkShape::Text if step_num.is_some() || kind == Some("label") => InkShape::Label,
             WireInkShape::Text => InkShape::Text,
             WireInkShape::Clear => return None,
         };
         let get_f64 = |k: &str| ink.params.get(k).and_then(|v| v.as_f64());
-        let x = get_f64("x").or_else(|| get_f64("cx")).unwrap_or(0.0);
-        let y = get_f64("y").or_else(|| get_f64("cy")).unwrap_or(0.0);
+        let x1 = get_f64("x1");
+        let y1 = get_f64("y1");
+        let x2 = get_f64("x2");
+        let y2 = get_f64("y2");
+        let x = x1.or_else(|| get_f64("x")).or_else(|| get_f64("cx")).unwrap_or(0.0);
+        let y = y1.or_else(|| get_f64("y")).or_else(|| get_f64("cy")).unwrap_or(0.0);
         let w = get_f64("w")
             .or_else(|| get_f64("width"))
             .or_else(|| get_f64("r").map(|r| r * 2.0))
@@ -3524,8 +3616,30 @@ mod desktop {
             .unwrap_or(48.0);
         let rect = overlay::Rect::new(x, y, w.max(8.0), h.max(8.0));
         let ttl_s = ink.ttl_ms.map(|ms| (ms as f64) / 1000.0);
-        let mut item = Ink::new(shape, rect, overlay::Rgba::hex(0x3D6B40, 0.92), now, ttl_s);
-        if let Some(text) = ink.params.get("text").and_then(|v| v.as_str()) {
+        let color = freefall_windows::draw::DrawColor::rgba(ink.color.as_deref())
+            .map(|c| {
+                let [r, g, b, _] = c.to_u8();
+                overlay::Rgba {
+                    r,
+                    g,
+                    b,
+                    a: (c.a as f32).clamp(0.0, 1.0),
+                }
+            })
+            .unwrap_or_else(|| overlay::Rgba::hex(0xFF6233, 0.94));
+        let mut item = Ink::new(shape, rect, color, now, ttl_s);
+        if let (Some(ex), Some(ey)) = (x2, y2) {
+            item.end = Some(overlay::Point::new(ex, ey));
+        }
+        let raw_text = ink.params.get("text").and_then(|v| v.as_str()).map(str::trim);
+        if let Some(k) = step_num {
+            item.text = Some(match raw_text {
+                Some(t) if !t.is_empty() => format!("#{k} {t}"),
+                _ => format!("#{k}"),
+            });
+        } else if let Some(text) = raw_text
+            && !text.is_empty()
+        {
             item.text = Some(text.to_string());
         }
         Some(item)

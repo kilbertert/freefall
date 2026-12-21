@@ -70,6 +70,22 @@ pub enum AxAction {
 }
 
 pub trait Accessibility {
+    /// Resolve a named or foreground app for a Full Screen query only.
+    fn query_unbound(
+        &mut self,
+        _app: Option<&str>,
+        _region: [f64; 4],
+        _frame: [u32; 2],
+    ) -> Result<(Option<String>, Vec<AxElement>), String> {
+        Ok((None, Vec::new()))
+    }
+
+    /// Focused [role, title] and app name. Never report a password or
+    /// focus outside the supplied target instance.
+    fn focused_summary(&self, _target: Option<TargetBinding>) -> Option<([String; 2], Option<String>)> {
+        None
+    }
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.

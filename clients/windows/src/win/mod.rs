@@ -5,6 +5,7 @@ pub mod audio;
 pub mod ax;
 pub mod capture;
 pub mod creds;
+pub mod font;
 pub mod hotkeys;
 pub mod input;
 pub mod jpeg;

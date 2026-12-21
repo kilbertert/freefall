@@ -1,4 +1,4 @@
-//! UI Automation on the bound target only: ElementFromHandleBuildCache on each
+//! UI Automation on one resolved app at a time: ElementFromHandleBuildCache on each
 //! of the target's top-level windows with one cache request (control view,
 //! subtree), then `uia::to_ax`. Field values are read afterwards for plain
 //! text fields only; a password field, and anything under one, is never read.
@@ -19,7 +19,7 @@ use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
     IUIAutomationValuePattern, TreeScope_Descendants, TreeScope_Subtree, UIA_AutomationIdPropertyId,
@@ -75,6 +75,7 @@ pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
     uia: IUIAutomation,
+    focus: Option<IUIAutomation2>,
     cache: IUIAutomationCacheRequest,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
@@ -99,9 +100,18 @@ impl WinAx {
             cache
                 .SetTreeFilter(&uia.ControlViewCondition().map_err(err("control view"))?)
                 .map_err(err("tree filter"))?;
+            // Focus reporting is optional. Never fall back to an unbounded client.
+            let focus = CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .and_then(|client| {
+                    client.SetConnectionTimeout(150)?;
+                    client.SetTransactionTimeout(150)?;
+                    Ok(client)
+                })
+                .ok();
             Ok(WinAx {
                 background,
                 uia,
+                focus,
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
@@ -199,7 +209,65 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     }
 }
 
+/// The same executable stem as the app picker, never a full path or document title.
+fn app_name(pid: u32) -> Option<String> {
+    let image = probe::image_path(pid)?;
+    Some(std::path::Path::new(&image).file_stem()?.to_string_lossy().into_owned())
+}
+
 impl Accessibility for WinAx {
+    fn query_unbound(
+        &mut self,
+        app: Option<&str>,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<(Option<String>, Vec<AxElement>), String> {
+        let target = match app.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => super::find_target(name).ok(),
+            None => foreground_pid().and_then(|pid| {
+                Some(TargetBinding {
+                    pid,
+                    start_time: probe::start_time(pid)?,
+                })
+            }),
+        };
+        let Some(binding) = target.filter(|t| t.pid != std::process::id()) else {
+            return Ok((None, Vec::new()));
+        };
+        let name = app_name(binding.pid);
+        let tree = match self.tree(binding, region, frame) {
+            // The app can close between resolution and the tree's identity check.
+            Err(_) if probe::start_time(binding.pid) != Some(binding.start_time) => return Ok((None, Vec::new())),
+            result => result?,
+        };
+        let (elements, _) = freefall_client_core::privacy::element_table(&tree, binding, frame);
+        Ok((name, elements))
+    }
+
+    fn focused_summary(&self, target: Option<TargetBinding>) -> Option<([String; 2], Option<String>)> {
+        let pid = foreground_pid()?;
+        if pid == std::process::id()
+            || target.is_some_and(|t| t.pid != pid || probe::start_time(pid) != Some(t.start_time))
+        {
+            return None;
+        }
+        // SAFETY: same-thread COM client. Fail closed before reading even the
+        // control name if ownership or password status is unknown.
+        unsafe {
+            let el = self.focus.as_ref()?.GetFocusedElement().ok()?;
+            if el.CurrentProcessId().ok()? as u32 != pid || el.CurrentIsPassword().ok()?.as_bool() {
+                return None;
+            }
+            let role = uia::role(el.CurrentControlType().ok()?.0);
+            let title = el.CurrentName().ok()?.to_string().chars().take(80).collect();
+            let name = app_name(pid);
+            if target.is_some_and(|t| probe::start_time(pid) != Some(t.start_time)) {
+                return None;
+            }
+            Some(([role.into(), title], name))
+        }
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();

@@ -57,10 +57,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WA_INACTIVE,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
@@ -73,6 +74,95 @@ use crate::ui::theme::{Accessibility, BuddyState, Palette, ThemeMode};
 
 const HOST_CLASS_NAME: &str = "FreefallUiHostWindow";
 const CF_UNICODETEXT_ID: u32 = 13;
+
+// ABI from imm.h. Keep these few calls local rather than enabling the full
+// Win32_UI_Input_Ime projection.
+const CFS_POINT: u32 = 0x0002;
+const CFS_CANDIDATEPOS: u32 = 0x0040;
+const GCS_COMPSTR: u32 = 0x0008;
+
+#[repr(C)]
+struct CompositionForm {
+    style: u32,
+    position: POINT,
+    area: RECT,
+}
+
+#[repr(C)]
+struct CandidateForm {
+    index: u32,
+    style: u32,
+    position: POINT,
+    area: RECT,
+}
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(hwnd: HWND) -> *mut c_void;
+    fn ImmReleaseContext(hwnd: HWND, context: *mut c_void) -> BOOL;
+    fn ImmSetCompositionWindow(context: *mut c_void, form: *const CompositionForm) -> BOOL;
+    fn ImmSetCandidateWindow(context: *mut c_void, form: *const CandidateForm) -> BOOL;
+    fn ImmGetCompositionStringW(context: *mut c_void, index: u32, buffer: *mut c_void, bytes: u32) -> i32;
+}
+
+struct ImeContext {
+    hwnd: HWND,
+    raw: *mut c_void,
+}
+
+impl ImeContext {
+    fn get(hwnd: HWND) -> Option<Self> {
+        // SAFETY: borrow the input context on the window's thread.
+        let raw = unsafe { ImmGetContext(hwnd) };
+        (!raw.is_null()).then(|| Self { hwnd, raw })
+    }
+
+    fn preedit(&self) -> Option<String> {
+        // SAFETY: IMM returns byte counts even for UTF-16. Query the size first,
+        // then decode only the units actually copied by the second call.
+        unsafe {
+            let bytes = ImmGetCompositionStringW(self.raw, GCS_COMPSTR, null_mut(), 0);
+            if bytes <= 0 || bytes % 2 != 0 {
+                return None;
+            }
+            let mut units = vec![0u16; bytes as usize / 2];
+            let copied = ImmGetCompositionStringW(self.raw, GCS_COMPSTR, units.as_mut_ptr().cast(), bytes as u32);
+            if copied <= 0 || copied > bytes || copied % 2 != 0 {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&units[..copied as usize / 2]))
+        }
+    }
+
+    fn position(&self, position: POINT) {
+        let composition = CompositionForm {
+            style: CFS_POINT,
+            position,
+            area: RECT::default(),
+        };
+        // Some IMEs position their first candidate list independently.
+        let candidates = CandidateForm {
+            index: 0,
+            style: CFS_CANDIDATEPOS,
+            position,
+            area: RECT::default(),
+        };
+        // SAFETY: both forms and the borrowed input context outlive the calls.
+        unsafe {
+            let _ = ImmSetCompositionWindow(self.raw, &composition);
+            let _ = ImmSetCandidateWindow(self.raw, &candidates);
+        }
+    }
+}
+
+impl Drop for ImeContext {
+    fn drop(&mut self) {
+        // SAFETY: release once against the same HWND used by ImmGetContext.
+        unsafe {
+            let _ = ImmReleaseContext(self.hwnd, self.raw);
+        }
+    }
+}
 
 /// Window chrome and lifecycle style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +282,8 @@ pub enum HostEvent {
     },
     CharInput(char),
     ImeStart,
+    /// Uncommitted text at the caret. Committed characters arrive via `CharInput`.
+    ImeComposition(Option<String>),
     ImeEnd,
     TabFocus {
         reverse: bool,
@@ -225,6 +317,7 @@ pub trait HostHandler {
 struct WindowTelemetry {
     last_canvas: Mutex<Option<Canvas>>,
     paint_tracker: Mutex<LatencyTracker>,
+    ime_cursor: Mutex<(f32, f32, f32)>,
 }
 
 impl WindowTelemetry {
@@ -232,6 +325,7 @@ impl WindowTelemetry {
         Self {
             last_canvas: Mutex::new(None),
             paint_tracker: Mutex::new(LatencyTracker::new()),
+            ime_cursor: Mutex::new((0.0, 0.0, 0.0)),
         }
     }
 }
@@ -353,6 +447,31 @@ impl HostHandle {
             1.0
         } else {
             (dpi as f32 / 96.0).clamp(1.0, 4.0)
+        }
+    }
+
+    /// Anchor the IME just below the caret. All coordinates are client DIPs.
+    pub fn set_ime_cursor(&self, x_dip: f32, y_dip: f32, line_h_dip: f32) {
+        if let Some(tel) = lookup_window_telemetry(self.hwnd)
+            && let Ok(mut cursor) = tel.ime_cursor.lock()
+        {
+            *cursor = (x_dip, y_dip, line_h_dip);
+        }
+        self.apply_ime_cursor();
+    }
+
+    fn apply_ime_cursor(&self) {
+        // IMM can synchronously send window messages: release both locks first.
+        let cursor = lookup_window_telemetry(self.hwnd).and_then(|tel| tel.ime_cursor.lock().ok().map(|c| *c));
+        if let Some((x, y, height)) = cursor
+            && height > 0.0
+            && let Some(context) = ImeContext::get(self.hwnd)
+        {
+            let scale = self.dpi_scale();
+            context.position(POINT {
+                x: (x * scale).round() as i32,
+                y: ((y + height) * scale).round() as i32,
+            });
         }
     }
 
@@ -1355,10 +1474,23 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_IME_STARTCOMPOSITION => {
             state.handler.on_event(HostEvent::ImeStart, &handle);
+            handle.apply_ime_cursor();
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_IME_COMPOSITION => {
+            if lparam.0 as u32 & GCS_COMPSTR != 0 {
+                let preedit = ImeContext::get(hwnd).and_then(|context| context.preedit());
+                state.handler.on_event(HostEvent::ImeComposition(preedit), &handle);
+            }
+            // Leave result strings to the default IME window and WM_CHAR.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_IME_ENDCOMPOSITION => {
-            state.handler.on_event(HostEvent::ImeEnd, &handle);
+            state.handler.on_event(HostEvent::ImeComposition(None), &handle);
+            // A handler can close the window synchronously.
+            if unsafe { GetWindowLongPtrW_checked(hwnd) } == state_ptr {
+                state.handler.on_event(HostEvent::ImeEnd, &handle);
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_ACTIVATE => {
@@ -1414,6 +1546,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
             }
             state.handler.on_event(HostEvent::DpiChanged { scale }, &handle);
+            handle.apply_ime_cursor();
             handle.request_repaint();
             LRESULT(0)
         }

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, FrameHold, Input};
+use freefall_client_core::backend::{Accessibility, AxAction, FrameHold, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -52,8 +52,19 @@ impl Brain {
 }
 
 fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
+    session_with_ax(mode, private, None)
+}
+
+fn session_with_ax(
+    mode: Mode,
+    private: bool,
+    ax: Option<Box<dyn Accessibility>>,
+) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
-    let (backends, handles) = fakes::backends(private.then_some(APP));
+    let (mut backends, handles) = fakes::backends(private.then_some(APP));
+    if let Some(ax) = ax {
+        backends.ax = ax;
+    }
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = mode;
     if private {
@@ -187,7 +198,7 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
-fn confirmations_are_denied_and_queries_never_read_other_apps() {
+fn confirmations_are_denied_and_queries_before_the_first_frame_read_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert_eq!(c.cfg.confirm, ConfirmPolicy::Deny);
     brain.say(
@@ -206,6 +217,118 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         json!({"query_id": "q1", "app": null, "elements": []})
     );
     assert!(h.ax_reads.borrow().is_empty());
+}
+
+struct ReportingAx {
+    private: bool,
+}
+
+impl Accessibility for ReportingAx {
+    fn tree(&mut self, target: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        assert!(self.private);
+        assert_eq!(target, APP);
+        Ok(vec![button("Private", [10, 10, 100, 30], true)])
+    }
+
+    fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+        unreachable!()
+    }
+
+    fn query_unbound(
+        &mut self,
+        app: Option<&str>,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<(Option<String>, Vec<AxElement>), String> {
+        assert!(!self.private);
+        assert_eq!(region, [0.0, 0.0, 1280.0, 800.0]);
+        assert_eq!(frame, fakes::FIXTURE_SIZE);
+        let element = AxElement {
+            role: "field".into(),
+            title: Some("Search".into()),
+            ..Default::default()
+        };
+        Ok((Some(app.unwrap_or("Foreground").into()), vec![element]))
+    }
+
+    fn focused_summary(&self, target: Option<TargetBinding>) -> Option<([String; 2], Option<String>)> {
+        assert_eq!(target, self.private.then_some(APP));
+        let name = if self.private { "fixtureapp" } else { "Foreground" };
+        Some((["field".into(), "Search".into()], Some(name.into())))
+    }
+}
+
+#[test]
+fn full_screen_queries_use_the_latest_frame_and_named_or_foreground_app() {
+    let (mut c, mut brain, _) = session_with_ax(Mode::Guide, false, Some(Box::new(ReportingAx { private: false })));
+    assert!(c.mapping_for_seq(None).is_none());
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    assert_eq!(c.mapping_for_seq(Some(99)), c.mapping_for_seq(Some(1)));
+    for app in [Some("Editor"), None] {
+        brain.say(ev::AX_QUERY, json!({"query_id":"q1", "app":app}));
+        c.pump(T).unwrap();
+        let result = brain.expect(ev::AX_RESULT);
+        assert_eq!(result["app"], app.unwrap_or("Foreground"));
+        assert_eq!(result["frame"], json!(fakes::FIXTURE_SIZE));
+        assert_eq!(result["elements"][0]["title"], "Search");
+    }
+}
+
+#[test]
+fn private_queries_and_focus_stay_bound_even_when_another_app_is_requested() {
+    let (mut c, mut brain, h) = session_with_ax(Mode::Guide, true, Some(Box::new(ReportingAx { private: true })));
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.expect(ev::AX_ELEMENTS);
+    brain.say(ev::AX_QUERY, json!({"query_id":"q1", "app":"Other"}));
+    c.pump(T).unwrap();
+    let result = brain.expect(ev::AX_RESULT);
+    assert_eq!(result["app"], "FixtureApp");
+    assert_eq!(result["elements"][0]["title"], "Private");
+    *h.pointer.borrow_mut() = Some(Point { x: 10.0, y: 20.0 });
+    assert!(c.publish_live_state().unwrap());
+    assert_eq!(brain.expect(ev::CLIENT_STATE)["frontmost_app"], "FixtureApp");
+}
+
+#[test]
+fn live_state_deduplicates_coarsely_but_sends_precise_pointer_and_fresh_focus() {
+    let (mut c, mut brain, h) = session_with_ax(Mode::Drive, false, Some(Box::new(ReportingAx { private: false })));
+    c.cfg.drive_consent = true;
+    *h.pointer.borrow_mut() = Some(Point { x: 24.0, y: -21.0 });
+    assert!(c.publish_live_state().unwrap());
+    let state = brain.expect(ev::CLIENT_STATE);
+    assert_eq!(state["pointer"], json!({"x":24.0,"y":-21.0}));
+    assert_eq!(state["drive_consent"], true);
+    assert_eq!(state["frontmost_app"], "Foreground");
+    assert_eq!(state["ax_focus"], json!({"role":"field","title":"Search"}));
+    *h.pointer.borrow_mut() = Some(Point { x: 22.0, y: -24.0 });
+    assert!(!c.publish_live_state().unwrap());
+    assert!(brain.idle());
+    *h.pointer.borrow_mut() = Some(Point { x: 22.0, y: -25.0 });
+    assert!(c.publish_live_state().unwrap());
+    assert_eq!(brain.expect(ev::CLIENT_STATE)["pointer"]["y"], -25.0);
+    h.held
+        .borrow_mut()
+        .apply(&PlannedEvent::KeyDown { key: "shift".into() });
+    assert!(c.publish_live_state().unwrap());
+    assert_eq!(brain.expect(ev::CLIENT_STATE)["held"], json!(["shift"]));
+    command(&mut brain, &mut c, json!([{"cmd_id":"c_1","line":"wait 0"}]));
+    assert!(c.publish_live_state().unwrap());
+    assert_eq!(brain.expect(ev::CLIENT_STATE)["ax_focus"]["after_cmd"], "c_1");
+    *h.hold.borrow_mut() = Some(FrameHold {
+        reason: "axTimeout".into(),
+        message: "Paused".into(),
+    });
+    assert!(!c.capture_once().unwrap());
+    let hold = brain.expect(ev::CLIENT_STATE);
+    assert!(c.publish_live_state().unwrap());
+    let live = brain.expect(ev::CLIENT_STATE);
+    assert_eq!(live["frames_held"], "axTimeout");
+    assert_eq!(live["frames_held_since"], hold["frames_held_since"]);
+    assert!(!c.publish_live_state().unwrap());
 }
 
 #[test]
@@ -1677,6 +1800,7 @@ fn unverified_brain_fails_closed_on_all_post_failure_calls() {
     assert_eq!(c.send_audio_end(None).unwrap_err(), NOT_OURS);
     assert_eq!(c.send_live_start(None, None).unwrap_err(), NOT_OURS);
     assert_eq!(c.send_answer_insert("hello").unwrap_err(), NOT_OURS);
+    assert_eq!(c.publish_live_state().unwrap_err(), NOT_OURS);
     assert_eq!(
         c.send_state(vec![], Point { x: 0.0, y: 0.0 }, None).unwrap_err(),
         NOT_OURS
