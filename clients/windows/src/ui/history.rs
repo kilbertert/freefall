@@ -922,8 +922,20 @@ pub fn render_history_rgba_interactive(
     interaction: &HistoryViewInteraction,
     theme: ThemeMode,
 ) -> (RgbaImage, HistoryLayout) {
+    render_history_rgba_scaled(state, interaction, theme, 1.0)
+}
+
+/// Renders a HiDPI History RGBA image at `scale` (clamped to `1.0..=4.0`) while keeping
+/// `HistoryLayout` hit regions and scroll bounds in logical `780x520` DIPs.
+pub fn render_history_rgba_scaled(
+    state: &HistoryState,
+    interaction: &HistoryViewInteraction,
+    theme: ThemeMode,
+    scale: f32,
+) -> (RgbaImage, HistoryLayout) {
+    let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
     let p = Palette::for_theme(theme);
-    let mut c = Canvas::new(HISTORY_WINDOW_WIDTH, HISTORY_WINDOW_HEIGHT, p.surface);
+    let mut c = Canvas::new_scaled(HISTORY_WINDOW_WIDTH, HISTORY_WINDOW_HEIGHT, scale, p.surface);
     let mut layout = HistoryLayout::default();
 
     let w = HISTORY_WINDOW_WIDTH as f32;
@@ -1366,4 +1378,32 @@ pub fn render_history_shot(theme: ThemeMode) -> Vec<u8> {
     let state = sample_history_state();
     let (img, _) = render_history_rgba(&state, theme);
     img.to_png()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_history_rgba_scaled_150_scales_buffer_and_keeps_logical_layout() {
+        let state = sample_history_state();
+        let ix = HistoryViewInteraction::default();
+        let (img1, layout1) = render_history_rgba_interactive(&state, &ix, ThemeMode::Dark);
+        let (img_hi, layout_hi) = render_history_rgba_scaled(&state, &ix, ThemeMode::Dark, 1.5);
+
+        assert_eq!((img1.width, img1.height), (HISTORY_WINDOW_WIDTH, HISTORY_WINDOW_HEIGHT));
+        assert_eq!(
+            (img_hi.width, img_hi.height),
+            (
+                (HISTORY_WINDOW_WIDTH as f32 * 1.5).round() as u32,
+                (HISTORY_WINDOW_HEIGHT as f32 * 1.5).round() as u32
+            )
+        );
+        assert_eq!(img_hi.pixels.len(), (img_hi.width * img_hi.height * 4) as usize);
+        assert_eq!(layout1.hit_regions, layout_hi.hit_regions);
+        assert_eq!(layout1.sidebar_viewport, layout_hi.sidebar_viewport);
+        assert_eq!(layout1.detail_viewport, layout_hi.detail_viewport);
+        assert!((layout1.sidebar_content_height - layout_hi.sidebar_content_height).abs() < f32::EPSILON);
+        assert!((layout1.detail_content_height - layout_hi.detail_content_height).abs() < f32::EPSILON);
+    }
 }

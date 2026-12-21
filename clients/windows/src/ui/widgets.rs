@@ -58,7 +58,7 @@ pub struct TextInputState {
     /// Selection anchor as a `char` index; `None` when no text is selected.
     anchor: Option<usize>,
     /// Active IME preedit text displayed at the caret before commit.
-    ime_preedit: Option<String>,
+    pub ime_preedit: Option<String>,
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
 }
@@ -197,6 +197,72 @@ impl TextInputState {
         self.text.replace_range(start..end, "");
     }
 
+    /// Delete active selection if any, else delete trailing whitespace plus the
+    /// preceding word or single CJK character (`Ctrl+Backspace`).
+    pub fn delete_word_backward(&mut self) {
+        if self.selection_range().is_some() {
+            self.push_undo();
+            self.delete_selection_internal();
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        let target = self.prev_word_boundary(self.cursor);
+        if target < self.cursor {
+            self.push_undo();
+            let start = self.byte_index(target);
+            let end = self.byte_index(self.cursor);
+            self.text.replace_range(start..end, "");
+            self.cursor = target;
+            self.anchor = None;
+        }
+    }
+
+    /// Place the caret at the character boundary closest to `local_x` (logical DIPs
+    /// relative to the text origin), clearing any active selection.
+    pub fn set_cursor_from_click_x(&mut self, local_x: f32, style: TypeStyle) {
+        self.anchor = None;
+        if local_x <= 0.0 || self.text.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let mut x = 0.0_f32;
+        let mut buf = [0u8; 4];
+        for (i, ch) in self.text.chars().enumerate() {
+            let s = ch.encode_utf8(&mut buf);
+            let cw = Canvas::measure_text(s, style);
+            if local_x < x + cw * 0.5 {
+                self.cursor = i;
+                return;
+            }
+            x += cw;
+        }
+        self.cursor = self.char_len();
+    }
+
+    /// Move caret one word/CJK unit to the left (`Ctrl+Left`), optionally extending selection.
+    pub fn move_word_left(&mut self, extend_selection: bool) {
+        if extend_selection && self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = self.prev_word_boundary(self.cursor);
+        if !extend_selection {
+            self.anchor = None;
+        }
+    }
+
+    /// Move caret one word/CJK unit to the right (`Ctrl+Right`), optionally extending selection.
+    pub fn move_word_right(&mut self, extend_selection: bool) {
+        if extend_selection && self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = self.next_word_boundary(self.cursor);
+        if !extend_selection {
+            self.anchor = None;
+        }
+    }
+
     pub fn move_left(&mut self, extend: bool) {
         if !extend && let Some((start, _)) = self.selection_range() {
             self.cursor = start;
@@ -312,6 +378,82 @@ impl TextInputState {
                 out
             }
             _ => self.text.clone(),
+        }
+    }
+
+    fn is_cjk(ch: char) -> bool {
+        matches!(
+            ch,
+            '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{FF00}'..='\u{FFEF}'
+        )
+    }
+
+    fn is_word_char(ch: char) -> bool {
+        (ch.is_alphanumeric() || ch == '_') && !Self::is_cjk(ch)
+    }
+
+    fn prev_word_boundary(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut idx = from.min(chars.len());
+        if idx == 0 {
+            return 0;
+        }
+        while idx > 0 && chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        if idx == 0 {
+            return 0;
+        }
+        let prev = chars[idx - 1];
+        if Self::is_cjk(prev) {
+            idx - 1
+        } else if Self::is_word_char(prev) {
+            while idx > 0 && Self::is_word_char(chars[idx - 1]) {
+                idx -= 1;
+            }
+            idx
+        } else {
+            while idx > 0
+                && !chars[idx - 1].is_whitespace()
+                && !Self::is_word_char(chars[idx - 1])
+                && !Self::is_cjk(chars[idx - 1])
+            {
+                idx -= 1;
+            }
+            idx
+        }
+    }
+
+    fn next_word_boundary(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        let mut idx = from.min(len);
+        if idx >= len {
+            return len;
+        }
+        while idx < len && chars[idx].is_whitespace() {
+            idx += 1;
+        }
+        if idx >= len {
+            return len;
+        }
+        let cur = chars[idx];
+        if Self::is_cjk(cur) {
+            idx + 1
+        } else if Self::is_word_char(cur) {
+            while idx < len && Self::is_word_char(chars[idx]) {
+                idx += 1;
+            }
+            idx
+        } else {
+            while idx < len
+                && !chars[idx].is_whitespace()
+                && !Self::is_word_char(chars[idx])
+                && !Self::is_cjk(chars[idx])
+            {
+                idx += 1;
+            }
+            idx
         }
     }
 
@@ -607,8 +749,10 @@ pub fn draw_text_input(
     if display.is_empty() {
         canvas.draw_text_vcenter(text_x, rect.y, rect.h, placeholder, TypeScale::BODY, palette.ink3);
     } else {
-        // Draw selection highlight if any.
-        if let Some((sel_s, sel_e)) = input.selection_range() {
+        // Draw selection highlight if any (when no IME composition is active).
+        if input.ime_preedit().is_none()
+            && let Some((sel_s, sel_e)) = input.selection_range()
+        {
             let prefix_s: String = input.text().chars().take(sel_s).collect();
             let prefix_e: String = input.text().chars().take(sel_e).collect();
             let sx0 = text_x + Canvas::measure_text(&prefix_s, TypeScale::BODY);
@@ -617,6 +761,19 @@ pub fn draw_text_input(
             canvas.fill_rounded_rect(sel_rect, 3.0, palette.canopy_soft);
         }
         canvas.draw_text_vcenter(text_x, rect.y, rect.h, &display, TypeScale::BODY, palette.ink);
+        // Subtle Canopy underline beneath active Windows IME composition preedit.
+        if let Some(pre) = input.ime_preedit()
+            && !pre.is_empty()
+        {
+            let before: String = input.text().chars().take(input.cursor()).collect();
+            let pre_x = text_x + Canvas::measure_text(&before, TypeScale::BODY);
+            let pre_w = Canvas::measure_text(pre, TypeScale::BODY).max(2.0);
+            let underline_y = rect.y + (rect.h + TypeScale::BODY.size) * 0.5 + 1.0;
+            canvas.fill_rect(
+                Rect::new(pre_x, underline_y, pre_w, 1.5),
+                palette.canopy.with_alpha(0.80),
+            );
+        }
     }
 
     if focused {
@@ -627,6 +784,17 @@ pub fn draw_text_input(
     }
 
     canvas.pop_clip();
+}
+
+/// Logical DIP caret rectangle `(caret_x, top_y, height)` for anchoring a native
+/// Windows IME candidate popup right under the active caret in `rect`.
+pub fn text_input_caret_dip(rect: Rect, state: &TextInputState) -> (f32, f32, f32) {
+    let display = state.display_text();
+    let preedit_len = state.ime_preedit().map(|s| s.chars().count()).unwrap_or(0);
+    let prefix: String = display.chars().take(state.cursor() + preedit_len).collect();
+    let caret_x =
+        (rect.x + Canvas::measure_text(&prefix, TypeScale::BODY)).clamp(rect.x, (rect.max_x() - 10.0).max(rect.x));
+    (caret_x, rect.y + 8.0, 22.0)
 }
 
 /// Dropdown / combo-box field (`App to share` picker in Private mode).
@@ -684,4 +852,115 @@ pub fn format_duration(seconds: f64) -> String {
 pub fn format_elapsed(seconds: f64) -> String {
     let total = seconds.max(0.0).floor() as u64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::ThemeMode;
+
+    #[test]
+    fn set_cursor_from_click_x_snaps_to_nearest_char_boundary_and_clears_selection() {
+        let mut input = TextInputState::with_text("hello");
+        input.select_all();
+        assert!(input.selection_range().is_some());
+
+        // Clicking at or before 0 places caret at index 0.
+        input.set_cursor_from_click_x(-4.0, TypeScale::BODY);
+        assert_eq!(input.cursor(), 0);
+        assert_eq!(input.selection_range(), None);
+
+        // Clicking past the end places caret at char_len.
+        input.set_cursor_from_click_x(500.0, TypeScale::BODY);
+        assert_eq!(input.cursor(), 5);
+
+        // Clicking right after "he" snaps to index 2.
+        let w_he = Canvas::measure_text("he", TypeScale::BODY);
+        input.set_cursor_from_click_x(w_he + 0.1, TypeScale::BODY);
+        assert_eq!(input.cursor(), 2);
+
+        // Clicking just before the midpoint of 'l' (index 2) keeps index 2; past midpoint snaps to 3.
+        let w_l = Canvas::measure_text("l", TypeScale::BODY);
+        input.set_cursor_from_click_x(w_he + w_l * 0.25, TypeScale::BODY);
+        assert_eq!(input.cursor(), 2);
+        input.set_cursor_from_click_x(w_he + w_l * 0.75, TypeScale::BODY);
+        assert_eq!(input.cursor(), 3);
+    }
+
+    #[test]
+    fn delete_word_backward_and_word_navigation_handle_latin_cjk_and_selection() {
+        let mut input = TextInputState::with_text("open hello   ");
+        input.delete_word_backward();
+        assert_eq!(input.text(), "open ");
+        assert_eq!(input.cursor(), 5);
+
+        // Undo restores the word + trailing spaces.
+        assert!(input.undo());
+        assert_eq!(input.text(), "open hello   ");
+
+        // Selection takes precedence over backward word delete.
+        input.move_home(false);
+        input.move_word_right(true);
+        assert_eq!(input.selected_text().as_deref(), Some("open"));
+        input.delete_word_backward();
+        assert_eq!(input.text(), " hello   ");
+        assert_eq!(input.cursor(), 0);
+
+        // Word left/right navigation across Latin words and CJK characters.
+        let mut cjk = TextInputState::with_text("ask 你好 world");
+        cjk.move_word_left(false);
+        assert_eq!(cjk.cursor(), 7); // start of "world"
+        cjk.move_word_left(false);
+        assert_eq!(cjk.cursor(), 5); // before '好'
+        cjk.delete_word_backward();
+        assert_eq!(cjk.text(), "ask 好 world");
+        assert_eq!(cjk.cursor(), 4);
+
+        cjk.move_home(false);
+        cjk.move_word_right(false);
+        assert_eq!(cjk.cursor(), 3); // end of "ask"
+        cjk.move_word_right(true);
+        assert_eq!(cjk.selected_text().as_deref(), Some(" 好"));
+    }
+
+    #[test]
+    fn draw_text_input_renders_ime_preedit_underline_and_caret_metrics() {
+        let pal = Palette::for_mode(ThemeMode::Light);
+        let rect = Rect::new(14.0, 60.0, 332.0, 40.0);
+
+        let mut base = TextInputState::with_text("hi ");
+        base.move_home(false);
+        base.move_right(false);
+        base.move_right(false);
+        base.move_right(false);
+
+        let mut with_ime = base.clone();
+        with_ime.set_ime_preedit(Some("nihao".to_string()));
+        assert_eq!(with_ime.ime_preedit.as_deref(), Some("nihao"));
+
+        let mut c_plain = Canvas::new(360.0, 120.0, 1.0);
+        draw_text_input(&mut c_plain, rect, &base, "Ask", true, 42.0, &pal);
+
+        let mut c_ime = Canvas::new(360.0, 120.0, 1.0);
+        draw_text_input(&mut c_ime, rect, &with_ime, "Ask", true, 42.0, &pal);
+
+        // IME preedit must paint Canopy underline pixels beneath "nihao".
+        let pre_x = rect.x + 42.0 + Canvas::measure_text("hi ", TypeScale::BODY);
+        let underline_y = rect.y + (rect.h + TypeScale::BODY.size) * 0.5 + 1.0;
+        let px_plain = c_plain.pixel_logical(pre_x + 4.0, underline_y + 0.5);
+        let px_ime = c_ime.pixel_logical(pre_x + 4.0, underline_y + 0.5);
+        assert_ne!(px_plain, px_ime, "IME preedit underline must visibly render");
+        assert!(
+            px_ime.r > px_ime.b + 40,
+            "IME underline should be tinted Canopy orange, got {px_ime:?}"
+        );
+
+        // Caret DIP helper advances past preedit and stays within rect bounds.
+        let text_rect = Rect::new(rect.x + 42.0, rect.y, rect.w - 42.0, rect.h);
+        let (cx_base, cy, ch) = text_input_caret_dip(text_rect, &base);
+        let (cx_ime, cy_ime, ch_ime) = text_input_caret_dip(text_rect, &with_ime);
+        assert_eq!((cy, ch), (rect.y + 8.0, 22.0));
+        assert_eq!((cy_ime, ch_ime), (rect.y + 8.0, 22.0));
+        assert!(cx_ime > cx_base, "caret must advance past active IME preedit");
+    }
 }

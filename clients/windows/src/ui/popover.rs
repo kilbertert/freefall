@@ -11,6 +11,7 @@ use super::widgets::{
     HitList, StepGlyphStatus, TextInputState, draw_canopy_switch, draw_card, draw_divider, draw_keycap,
     draw_link_button, draw_primary_button, draw_scrollbar, draw_secondary_button, draw_section_header,
     draw_segmented_control, draw_status_dot, draw_step_glyph, draw_text_input, format_duration, format_elapsed,
+    text_input_caret_dip,
 };
 
 // ============================================================================
@@ -539,7 +540,10 @@ impl PopoverState {
     /// redundant mouse-move repaints while moving inside the same control or blank space.
     pub fn update_hover(&mut self, pos: impl Into<Option<Point>>, layout: &PopoverLayout) -> bool {
         let pos = pos.into();
-        let next = pos.and_then(|pt| layout.hit_test(pt));
+        let next = pos.and_then(|pt| match layout.hit_test(pt) {
+            Some(PopoverAction::FocusAskAt(_)) => Some(PopoverAction::FocusAsk),
+            other => other,
+        });
         self.hover_pos = pos;
         if next != self.hovered_action {
             self.hovered_action = next;
@@ -569,6 +573,10 @@ impl PopoverState {
             PopoverAction::FocusAsk => {
                 self.ask_focused = true;
             }
+            PopoverAction::FocusAskAt(local_x) => {
+                self.ask_focused = true;
+                self.ask_input.set_cursor_from_click_x(*local_x, TypeScale::BODY);
+            }
             PopoverAction::DismissShortcutNotice => {
                 self.talk_moved_note = None;
             }
@@ -582,6 +590,9 @@ impl PopoverState {
             }
             PopoverAction::SelectMode(m) => {
                 let _ = self.select_mode(*m);
+            }
+            PopoverAction::RequestDriveConsent => {
+                self.answer_note = Some("Enable Drive in Settings > Safety".to_string());
             }
             PopoverAction::DismissAnswer => {
                 self.answer = None;
@@ -607,7 +618,7 @@ impl PopoverState {
 }
 
 /// Every interactive action emitted by [`PopoverView`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PopoverAction {
     OpenSettings,
     OpenHistory,
@@ -616,6 +627,7 @@ pub enum PopoverAction {
     OpenOtherModels,
     ToggleMic,
     FocusAsk,
+    FocusAskAt(f32),
     SubmitAsk(String),
     DismissShortcutNotice,
     ChangeShortcut,
@@ -623,6 +635,7 @@ pub enum PopoverAction {
     DismissUpdate,
     ToggleLive,
     SelectMode(InputMode),
+    RequestDriveConsent,
     DismissAnswer,
     CopyAnswer,
     InsertAnswer,
@@ -638,6 +651,7 @@ pub struct PopoverLayout {
     pub width: f32,
     pub height: f32,
     pub natural_height: f32,
+    pub ask_rect: Rect,
     pub activity_viewport: Rect,
     pub activity_content_height: f32,
     pub hits: HitList<PopoverAction>,
@@ -645,7 +659,16 @@ pub struct PopoverLayout {
 
 impl PopoverLayout {
     pub fn hit_test(&self, pt: Point) -> Option<PopoverAction> {
-        self.hits.hit_test(pt)
+        match self.hits.hit_test(pt) {
+            Some(PopoverAction::FocusAsk) => Some(PopoverAction::FocusAskAt((pt.x - self.ask_rect.x).max(0.0))),
+            other => other,
+        }
+    }
+
+    /// Logical DIP caret rectangle `(caret_x, top_y, height)` for the Ask field,
+    /// used to anchor the native Windows IME candidate window beneath the caret.
+    pub fn ask_caret_dip(&self, state: &PopoverState) -> (f32, f32, f32) {
+        text_input_caret_dip(self.ask_rect, &state.ask_input)
     }
 }
 
@@ -797,15 +820,16 @@ impl PopoverView {
         }
 
         // 5. Ask field (height 40, leading 28×28 mic button + text input)
-        {
+        let ask_rect = {
             let field_rect = Rect::new(x, y, w, 40.0);
+            let leading_inset = 42.0;
             draw_text_input(
                 &mut canvas,
                 field_rect,
                 &state.ask_input,
                 "Ask Freefall to do something",
                 state.ask_focused,
-                42.0,
+                leading_inset,
                 &p,
             );
             hits.push(Rect::new(x + 40.0, y, w - 40.0, 40.0), PopoverAction::FocusAsk);
@@ -821,8 +845,10 @@ impl PopoverView {
                 canvas.draw_icon_mic(mcx, mcy, 12.5, p.canopy);
             }
             hits.push(mic_rect, PopoverAction::ToggleMic);
+            let text_rect = Rect::new(x + leading_inset, y, w - leading_inset, 40.0);
             y += 40.0 + 6.0;
-        }
+            text_rect
+        };
 
         // 6. Talk shortcut hint row (`Hold [Ctrl+Space] to talk from any app` + `Instant: “scroll down”`)
         {
@@ -961,10 +987,12 @@ impl PopoverView {
             ];
             let seg_rects = draw_segmented_control(&mut canvas, seg_rect, &seg_items, state.mode.index(), &p);
             for (i, sr) in seg_rects.into_iter().enumerate() {
-                if let Some(m) = InputMode::from_index(i)
-                    && (m != InputMode::Drive || state.drive_consent)
-                {
-                    hits.push(sr, PopoverAction::SelectMode(m));
+                if let Some(m) = InputMode::from_index(i) {
+                    if m == InputMode::Drive && !state.drive_consent {
+                        hits.push(sr, PopoverAction::RequestDriveConsent);
+                    } else {
+                        hits.push(sr, PopoverAction::SelectMode(m));
+                    }
                 }
             }
             y += 28.0 + 7.0;
@@ -1252,6 +1280,7 @@ impl PopoverView {
                 width: CommandBox::WIDTH,
                 height,
                 natural_height,
+                ask_rect,
                 activity_viewport,
                 activity_content_height: act_h,
                 hits,
@@ -1496,4 +1525,68 @@ pub fn render_popover_demo_shot(theme: ThemeMode) -> Vec<u8> {
     let state = sample_popover_demo_state();
     let (canvas, _) = PopoverView::render(&state, theme, 2.0, None);
     canvas.encode_png()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_drive_consent_hit_tests_when_drive_consent_is_off() {
+        let mut state = sample_popover_state();
+        state.drive_consent = false;
+        let (_canvas, layout) = PopoverView::render(&state, ThemeMode::Light, 1.0, None);
+
+        // SelectMode(Drive) remains unavailable, while RequestDriveConsent is hit-testable.
+        assert!(
+            layout
+                .hits
+                .rect_of(&PopoverAction::SelectMode(InputMode::Drive))
+                .is_none()
+        );
+        let drive_rect = layout
+            .hits
+            .rect_of(&PopoverAction::RequestDriveConsent)
+            .expect("Drive segment must emit RequestDriveConsent when !drive_consent");
+        let hit = layout.hit_test(Point::new(drive_rect.mid_x(), drive_rect.mid_y()));
+        assert_eq!(hit, Some(PopoverAction::RequestDriveConsent));
+
+        state.apply_local(&PopoverAction::RequestDriveConsent);
+        assert_eq!(state.answer_note.as_deref(), Some("Enable Drive in Settings > Safety"));
+        assert_eq!(state.mode, InputMode::Background);
+    }
+
+    #[test]
+    fn ask_click_focuses_at_local_x_and_reports_ime_caret_dip() {
+        let mut state = sample_popover_state();
+        state.ask_input = TextInputState::with_text("scroll down");
+        let (_canvas, layout) = PopoverView::render(&state, ThemeMode::Dark, 1.0, None);
+
+        // Clicking inside ask_rect emits FocusAskAt(local_x) and moves the caret.
+        let w_sc = Canvas::measure_text("sc", TypeScale::BODY);
+        let click_pt = Point::new(layout.ask_rect.x + w_sc + 0.1, layout.ask_rect.mid_y());
+        let action = layout.hit_test(click_pt).expect("Ask field hit");
+        assert!(matches!(action, PopoverAction::FocusAskAt(_)));
+
+        state.apply_local(&action);
+        assert!(state.ask_focused);
+        assert_eq!(state.ask_input.cursor(), 2);
+
+        // ask_caret_dip returns caret coordinates anchored to layout.ask_rect.
+        let (cx, cy, ch) = layout.ask_caret_dip(&state);
+        assert!((cx - (layout.ask_rect.x + w_sc)).abs() < 0.5);
+        assert_eq!((cy, ch), (layout.ask_rect.y + 8.0, 22.0));
+
+        // Moving hover inside Ask field suppresses redundant hover repaints.
+        assert!(state.update_hover(Some(click_pt), &layout));
+        assert!(!state.update_hover(Some(Point::new(click_pt.x + 12.0, click_pt.y)), &layout));
+    }
+
+    #[test]
+    fn sample_popover_shots_still_render_valid_pngs() {
+        let light = render_popover_shot(ThemeMode::Light);
+        let dark = render_popover_shot(ThemeMode::Dark);
+        assert_eq!(&light[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&dark[..8], b"\x89PNG\r\n\x1a\n");
+    }
 }

@@ -1515,9 +1515,29 @@ fn glyph_for(ch: char) -> Glyph {
     }
 }
 
+#[inline]
+fn is_cjk_wide(ch: char) -> bool {
+    // Covers CJK Radicals/Kangxi, CJK Symbols/Hiragana/Katakana (\u{3000}..=\u{30FF}),
+    // CJK Unified Ideographs (\u{2E80}..=\u{9FFF}), Hangul Syllables (\u{AC00}..=\u{D7AF}),
+    // and Halfwidth/Fullwidth Forms (\u{FF00}..=\u{FFEF}).
+    matches!(
+        ch,
+        '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{FF00}'..='\u{FFEF}'
+    )
+}
+
+#[inline]
+fn char_advance(ch: char, size: f64) -> f64 {
+    if is_cjk_wide(ch) {
+        0.95 * size
+    } else {
+        glyph_for(ch).advance * size
+    }
+}
+
 /// Measure proportional width of `text` in logical DIPs for font size `size`.
 pub fn measure_text(text: &str, size: f64) -> f64 {
-    text.chars().map(|ch| glyph_for(ch).advance * size).sum()
+    text.chars().map(|ch| char_advance(ch, size)).sum()
 }
 
 /// Truncate `text` with a trailing `…` so its measured width never exceeds `max_width` DIPs.
@@ -1533,7 +1553,7 @@ pub fn truncate_text_to_width(text: &str, size: f64, max_width: f64) -> String {
     let mut out = String::new();
     let mut width = 0.0;
     for ch in text.chars() {
-        let cw = glyph_for(ch).advance * size;
+        let cw = char_advance(ch, size);
         if width + cw > budget {
             break;
         }
@@ -1588,8 +1608,50 @@ impl Canvas {
             };
         let mut cursor_x = origin.x;
         for ch in text.chars() {
+            #[cfg(windows)]
+            if !ch.is_ascii()
+                && !matches!(
+                    ch,
+                    '\u{2019}'
+                        | '\u{2018}'
+                        | '\u{2013}'
+                        | '\u{2014}'
+                        | '\u{2026}'
+                        | '\u{201C}'
+                        | '\u{201D}'
+                        | '→'
+                        | '·'
+                        | '•'
+                        | '×'
+                        | '✓'
+                )
+                && let Some(glyph) = crate::win::font::rasterize_glyph(
+                    ch,
+                    (style.size * self.scale).round().max(8.0) as u32,
+                    matches!(style.weight, FontWeight::Semibold | FontWeight::Heavy),
+                    style.monospace,
+                )
+            {
+                let ox = (cursor_x * self.scale).round() as i32;
+                let oy = (origin.y * self.scale).round() as i32;
+                let gw = glyph.width as i32;
+                let gh = glyph.height as i32;
+                for py in 0..gh {
+                    let row = (py as usize) * (glyph.width as usize);
+                    for px in 0..gw {
+                        let cov = glyph.alpha[row + px as usize] as f32 / 255.0;
+                        if cov > 0.004 {
+                            self.blend_pixel(ox + px, oy + py, color, cov);
+                        }
+                    }
+                }
+                cursor_x += (glyph.advance_px as f64 / self.scale).max(0.5 * style.size);
+                continue;
+            }
             let g = glyph_for(ch);
-            let adv = if style.monospace {
+            let adv = if is_cjk_wide(ch) {
+                0.95 * style.size
+            } else if style.monospace {
                 0.58 * style.size
             } else {
                 g.advance * style.size
@@ -2089,7 +2151,159 @@ pub fn render_speech_bubble(
     }
 }
 
-/// Draw legacy `InkLayer` annotations (`circle`, `highlight`, `arrow`, `label`, `text`, `rect`).
+/// Parse an optional leading step number such as `"#1 Click Search"` or `"1. Click Search"`.
+fn parse_step_prefix(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=2).contains(&digits_len) {
+            let num = &rest[..digits_len];
+            let after = &rest[digits_len..];
+            if after.is_empty() {
+                return Some((num, ""));
+            }
+            if let Some(tail) = after
+                .strip_prefix(". ")
+                .or_else(|| after.strip_prefix(' '))
+                .or_else(|| after.strip_prefix(':'))
+            {
+                return Some((num, tail.trim_start()));
+            }
+        }
+    } else {
+        let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=2).contains(&digits_len) {
+            let num = &trimmed[..digits_len];
+            let after = &trimmed[digits_len..];
+            if let Some(tail) = after.strip_prefix('.')
+                && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+            {
+                return Some((num, tail.trim_start()));
+            }
+        }
+    }
+    None
+}
+
+struct InkPillMetrics {
+    width: f64,
+    height: f64,
+    step_num: Option<String>,
+    body: String,
+    badge_d: f64,
+}
+
+fn measure_ink_pill(txt: &str, style: TypeStyle) -> InkPillMetrics {
+    let h = style.size + 12.0;
+    if let Some((num, body)) = parse_step_prefix(txt) {
+        let badge_d = (style.size + 4.0).max(16.0);
+        if body.is_empty() {
+            InkPillMetrics {
+                width: 6.0 + badge_d + 6.0,
+                height: h,
+                step_num: Some(num.to_string()),
+                body: String::new(),
+                badge_d,
+            }
+        } else {
+            let fitted = truncate_text_to_width(body, style.size, 260.0);
+            let tw = measure_text(&fitted, style.size).min(260.0);
+            InkPillMetrics {
+                width: 6.0 + badge_d + 6.0 + tw + 10.0,
+                height: h,
+                step_num: Some(num.to_string()),
+                body: fitted,
+                badge_d,
+            }
+        }
+    } else {
+        let fitted = truncate_text_to_width(txt, style.size, 280.0);
+        let tw = measure_text(&fitted, style.size).min(280.0);
+        InkPillMetrics {
+            width: tw + 20.0,
+            height: h,
+            step_num: None,
+            body: fitted,
+            badge_d: 0.0,
+        }
+    }
+}
+
+/// Anchor a sleek floating pill badge just above the top-left of `anchor` (clamped on screen).
+fn anchor_pill_above_top_left(anchor: Rect, w: f64, h: f64, screen_w: f64, screen_h: f64) -> Rect {
+    let pad = 6.0;
+    let x = anchor.x.clamp(pad, (screen_w - w - pad).max(pad));
+    let y = if anchor.y - pad - h >= pad {
+        anchor.y - pad - h
+    } else {
+        (anchor.max_y() + pad).clamp(pad, (screen_h - h - pad).max(pad))
+    };
+    Rect::new(x, y, w, h)
+}
+
+/// Anchor a standalone `InkShape::Label` pill below (or above) `anchor` (clamped on screen).
+fn anchor_label_pill(anchor: Rect, w: f64, h: f64, screen_w: f64, screen_h: f64) -> Rect {
+    let below = anchor.max_y() + 10.0 + h < screen_h;
+    let x = (anchor.mid_x() - w * 0.5).clamp(8.0, (screen_w - w - 8.0).max(8.0));
+    let y = if below {
+        anchor.max_y() + 10.0
+    } else {
+        (anchor.min_y() - 10.0 - h).clamp(8.0, (screen_h - h - 8.0).max(8.0))
+    };
+    Rect::new(x, y, w, h)
+}
+
+/// Anchor a standalone `InkShape::Text` pill centered on `anchor` (clamped on screen).
+fn anchor_text_pill(anchor: Rect, w: f64, h: f64, screen_w: f64, screen_h: f64) -> Rect {
+    let pad = 6.0;
+    let x = (anchor.mid_x() - w * 0.5).clamp(pad, (screen_w - w - pad).max(pad));
+    let y = (anchor.mid_y() - h * 0.5).clamp(pad, (screen_h - h - pad).max(pad));
+    Rect::new(x, y, w, h)
+}
+
+fn draw_ink_pill(canvas: &mut Canvas, box_r: Rect, metrics: &InkPillMetrics, style: TypeStyle, accent: Rgba, op: f32) {
+    let corner_r = box_r.height * 0.5;
+    // Soft elevation shadow so floating Canopy badges stay legible on any desktop backdrop.
+    canvas.draw_rounded_shadow(box_r, corner_r, Rgba::black(0.22 * op), 4.0, 2.0);
+    // Sleek dark Canopy pill surface with colored accent stroke.
+    let fill = Rgba::hex(0x161820, 0.92 * op);
+    canvas.fill_rounded_rect(box_r, corner_r, fill);
+    canvas.stroke_rounded_rect(box_r, corner_r, 1.25, accent.scale_alpha(0.88));
+
+    let text_y = box_r.y + (box_r.height - style.size) * 0.5 - 0.5;
+    if let Some(num) = &metrics.step_num {
+        let cx = box_r.x + 6.0 + metrics.badge_d * 0.5;
+        let cy = box_r.mid_y();
+        let badge_col = palette::CANOPY.light.scale_alpha(op);
+        canvas.fill_circle(Point::new(cx, cy), metrics.badge_d * 0.5, badge_col);
+        let num_w = measure_text(num, typography::CAPTION.size);
+        canvas.draw_text(
+            num,
+            Point::new(cx - num_w * 0.5, cy - typography::CAPTION.size * 0.48),
+            typography::CAPTION,
+            Rgba::white(op),
+        );
+        if !metrics.body.is_empty() {
+            canvas.draw_text(
+                &metrics.body,
+                Point::new(box_r.x + 6.0 + metrics.badge_d + 6.0, text_y),
+                style,
+                Rgba::white(op),
+            );
+        }
+    } else if !metrics.body.is_empty() {
+        canvas.draw_text(
+            &metrics.body,
+            Point::new(box_r.x + 10.0, text_y),
+            style,
+            Rgba::white(op),
+        );
+    }
+}
+
+/// Draw `InkLayer` annotations (`circle`, `highlight`, `arrow`, `label`, `text`, `rect`)
+/// with 1:1 macOS Canopy visual fidelity (floating label badges, 360° directional
+/// arrowheads, and numbered step-prefix badges).
 pub fn render_ink_layer(canvas: &mut Canvas, inks: &[Ink], origin: Point, time: f64) {
     let screen_w = canvas.logical_width;
     let screen_h = canvas.logical_height;
@@ -2106,71 +2320,95 @@ pub fn render_ink_layer(canvas: &mut Canvas, inks: &[Ink], origin: Point, time: 
                 canvas.set_clip(Some(local_clips));
             }
         }
+        let mut badge_anchor: Option<Rect> = None;
         match ink.shape {
-            InkShape::Circle => canvas.stroke_ellipse(r, 3.0, col),
+            InkShape::Circle => {
+                if (r.width - r.height).abs() <= 1.0 {
+                    let rad = (r.width.min(r.height) * 0.5).max(0.5);
+                    canvas.stroke_circle(Point::new(r.mid_x(), r.mid_y()), rad, 3.0, col);
+                } else {
+                    canvas.stroke_ellipse(r, 3.0, col);
+                }
+                badge_anchor = Some(r);
+            }
             InkShape::Highlight => {
                 let hr = r.inset_by(-3.0, -3.0);
-                canvas.fill_rounded_rect(hr, 6.0, col.scale_alpha(0.14));
-                canvas.stroke_rounded_rect(hr, 6.0, 2.5, col);
+                canvas.fill_rounded_rect(hr, 6.0, ink.color.with_alpha(0.24 * op));
+                canvas.stroke_rounded_rect(hr, 6.0, 2.0, col.scale_alpha(0.85));
+                badge_anchor = Some(hr);
             }
             InkShape::Arrow => {
-                if let Some(end) = ink.end {
-                    let a = r.origin();
-                    let b = end - origin;
-                    let angle = (b.y - a.y).atan2(b.x - a.x);
-                    let head = 14.0;
-                    let shaft_end = Point::new(b.x - angle.cos() * head * 0.6, b.y - angle.sin() * head * 0.6);
-                    canvas.stroke_line(a, shaft_end, 3.0, col);
+                let start = Point::new(r.x, r.y);
+                let end = ink
+                    .end
+                    .map(|e| e - origin)
+                    .unwrap_or_else(|| Point::new(r.max_x(), r.max_y()));
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                let len = dx.hypot(dy);
+                if len > 0.5 {
+                    let angle = dy.atan2(dx);
+                    let head_len = (len * 0.35).clamp(10.0, 16.0);
+                    let wing_angle = PI / 6.5;
+                    let shaft_end = Point::new(
+                        end.x - angle.cos() * head_len * 0.65,
+                        end.y - angle.sin() * head_len * 0.65,
+                    );
+                    canvas.stroke_line(start, shaft_end, 3.0, col);
                     let left = Point::new(
-                        b.x - (angle - PI / 7.0).cos() * head,
-                        b.y - (angle - PI / 7.0).sin() * head,
+                        end.x - (angle - wing_angle).cos() * head_len,
+                        end.y - (angle - wing_angle).sin() * head_len,
                     );
                     let right = Point::new(
-                        b.x - (angle + PI / 7.0).cos() * head,
-                        b.y - (angle + PI / 7.0).sin() * head,
+                        end.x - (angle + wing_angle).cos() * head_len,
+                        end.y - (angle + wing_angle).sin() * head_len,
                     );
-                    canvas.fill_triangle(b, left, right, col);
+                    canvas.fill_triangle(end, left, right, col);
+                    canvas.stroke_line(end, left, 2.2, col);
+                    canvas.stroke_line(end, right, 2.2, col);
                 }
+                let min_x = start.x.min(end.x);
+                let min_y = start.y.min(end.y);
+                badge_anchor = Some(Rect::new(
+                    min_x,
+                    min_y,
+                    (start.x.max(end.x) - min_x).max(1.0),
+                    (start.y.max(end.y) - min_y).max(1.0),
+                ));
             }
             InkShape::Label => {
                 if let Some(txt) = &ink.text
-                    && !txt.is_empty()
+                    && !txt.trim().is_empty()
                 {
-                    let fitted = truncate_text_to_width(txt, typography::HEADLINE.size, 280.0);
-                    let tw = measure_text(&fitted, typography::HEADLINE.size).min(280.0);
-                    let w = tw + 20.0;
-                    let h = typography::HEADLINE.size + 12.0;
-                    let below = r.max_y() + 10.0 + h < screen_h;
-                    let x = (r.mid_x() - w * 0.5).clamp(8.0, (screen_w - w - 8.0).max(8.0));
-                    let y = if below { r.max_y() + 10.0 } else { r.min_y() - 10.0 - h };
-                    let box_r = Rect::new(x, y, w, h);
-                    canvas.fill_rounded_rect(box_r, h * 0.5, col);
-                    canvas.draw_text(
-                        &fitted,
-                        Point::new(box_r.x + 10.0, box_r.y + 5.5),
-                        typography::HEADLINE,
-                        Rgba::white(op),
-                    );
+                    let metrics = measure_ink_pill(txt, typography::HEADLINE);
+                    let box_r = anchor_label_pill(r, metrics.width, metrics.height, screen_w, screen_h);
+                    draw_ink_pill(canvas, box_r, &metrics, typography::HEADLINE, col, op);
                 }
             }
             InkShape::Text => {
                 if let Some(txt) = &ink.text
-                    && !txt.is_empty()
+                    && !txt.trim().is_empty()
                 {
-                    let tw = measure_text(txt, typography::HEADLINE.size);
-                    canvas.draw_text(
-                        txt,
-                        Point::new(r.mid_x() - tw * 0.5, r.mid_y() - typography::HEADLINE.size * 0.5),
-                        typography::HEADLINE,
-                        col,
-                    );
+                    let metrics = measure_ink_pill(txt, typography::HEADLINE);
+                    let box_r = anchor_text_pill(r, metrics.width, metrics.height, screen_w, screen_h);
+                    draw_ink_pill(canvas, box_r, &metrics, typography::HEADLINE, col, op);
                 }
             }
             InkShape::Rect => {
-                canvas.stroke_dashed_rounded_rect(r, 6.0, 2.0, 6.0, 4.0, col);
+                canvas.stroke_dashed_rounded_rect(r, 6.0, 2.5, 6.0, 4.0, col);
+                badge_anchor = Some(r);
             }
         }
         canvas.set_clip(None);
+
+        // Optional floating Canopy pill badge anchored just above top-left of shape.
+        if let (Some(anchor), Some(txt)) = (badge_anchor, &ink.text)
+            && !txt.trim().is_empty()
+        {
+            let metrics = measure_ink_pill(txt, typography::LABEL);
+            let box_r = anchor_pill_above_top_left(anchor, metrics.width, metrics.height, screen_w, screen_h);
+            draw_ink_pill(canvas, box_r, &metrics, typography::LABEL, col, op);
+        }
     }
 }
 
@@ -2698,58 +2936,84 @@ pub fn compute_dirty_rect(model: &BuddyModel, monitor_origin: Point, monitor_siz
             continue;
         }
         let r = ink.rect.offset_by(-monitor_origin.x, -monitor_origin.y);
+        let mut badge_anchor: Option<Rect> = None;
         let bounds = match ink.shape {
-            InkShape::Circle => r.inset_by(-6.0, -6.0),
-            InkShape::Highlight => r.inset_by(-8.0, -8.0),
+            InkShape::Circle => {
+                badge_anchor = Some(r);
+                r.inset_by(-6.0, -6.0)
+            }
+            InkShape::Highlight => {
+                let hr = r.inset_by(-3.0, -3.0);
+                badge_anchor = Some(hr);
+                hr.inset_by(-5.0, -5.0)
+            }
             InkShape::Arrow => {
-                if let Some(end) = ink.end {
-                    let a = r.origin();
-                    let b = end - monitor_origin;
-                    let min_x = a.x.min(b.x);
-                    let min_y = a.y.min(b.y);
-                    let max_x = a.x.max(b.x);
-                    let max_y = a.y.max(b.y);
-                    Rect::new(min_x, min_y, (max_x - min_x).max(0.1), (max_y - min_y).max(0.1)).inset_by(-22.0, -22.0)
-                } else {
-                    Rect::ZERO
-                }
+                let a = Point::new(r.x, r.y);
+                let b = ink
+                    .end
+                    .map(|e| e - monitor_origin)
+                    .unwrap_or_else(|| Point::new(r.max_x(), r.max_y()));
+                let min_x = a.x.min(b.x);
+                let min_y = a.y.min(b.y);
+                let max_x = a.x.max(b.x);
+                let max_y = a.y.max(b.y);
+                let arrow_rect = Rect::new(min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0));
+                badge_anchor = Some(arrow_rect);
+                arrow_rect.inset_by(-22.0, -22.0)
             }
             InkShape::Label => {
                 if let Some(txt) = &ink.text
-                    && !txt.is_empty()
+                    && !txt.trim().is_empty()
                 {
-                    let fitted = truncate_text_to_width(txt, typography::HEADLINE.size, 280.0);
-                    let tw = measure_text(&fitted, typography::HEADLINE.size).min(280.0);
-                    let w = tw + 20.0;
-                    let h = typography::HEADLINE.size + 12.0;
-                    let below = r.max_y() + 10.0 + h < monitor_size.height;
-                    let x = (r.mid_x() - w * 0.5).clamp(8.0, (monitor_size.width - w - 8.0).max(8.0));
-                    let y = if below { r.max_y() + 10.0 } else { r.min_y() - 10.0 - h };
-                    Rect::new(x, y, w, h).inset_by(-4.0, -4.0)
+                    let metrics = measure_ink_pill(txt, typography::HEADLINE);
+                    let box_r = anchor_label_pill(
+                        r,
+                        metrics.width,
+                        metrics.height,
+                        monitor_size.width,
+                        monitor_size.height,
+                    );
+                    box_r.inset_by(-14.0, -14.0)
                 } else {
                     Rect::ZERO
                 }
             }
             InkShape::Text => {
                 if let Some(txt) = &ink.text
-                    && !txt.is_empty()
+                    && !txt.trim().is_empty()
                 {
-                    let tw = measure_text(txt, typography::HEADLINE.size);
-                    let th = typography::HEADLINE.size * 1.4;
-                    Rect::new(
-                        r.mid_x() - tw * 0.5,
-                        r.mid_y() - typography::HEADLINE.size * 0.5,
-                        tw,
-                        th,
-                    )
-                    .inset_by(-6.0, -6.0)
+                    let metrics = measure_ink_pill(txt, typography::HEADLINE);
+                    let box_r = anchor_text_pill(
+                        r,
+                        metrics.width,
+                        metrics.height,
+                        monitor_size.width,
+                        monitor_size.height,
+                    );
+                    box_r.inset_by(-14.0, -14.0)
                 } else {
                     Rect::ZERO
                 }
             }
-            InkShape::Rect => r.inset_by(-5.0, -5.0),
+            InkShape::Rect => {
+                badge_anchor = Some(r);
+                r.inset_by(-6.0, -6.0)
+            }
         };
         include_dirty(&mut acc, bounds);
+        if let (Some(anchor), Some(txt)) = (badge_anchor, &ink.text)
+            && !txt.trim().is_empty()
+        {
+            let metrics = measure_ink_pill(txt, typography::LABEL);
+            let box_r = anchor_pill_above_top_left(
+                anchor,
+                metrics.width,
+                metrics.height,
+                monitor_size.width,
+                monitor_size.height,
+            );
+            include_dirty(&mut acc, box_r.inset_by(-14.0, -14.0));
+        }
     }
 
     // 2. Flight trail dots.
@@ -3305,4 +3569,116 @@ pub fn physical_client_to_dip(px: f32, py: f32, window_dpi_scale: f32) -> (f32, 
         1.0
     };
     (px / scale, py / scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alpha_at(canvas: &Canvas, lx: u32, ly: u32) -> u8 {
+        let idx = ((ly as usize) * (canvas.width as usize) + (lx as usize)) * 4 + 3;
+        canvas.pixels[idx]
+    }
+
+    fn rgb_at(canvas: &Canvas, lx: u32, ly: u32) -> (u8, u8, u8, u8) {
+        let idx = ((ly as usize) * (canvas.width as usize) + (lx as usize)) * 4;
+        (
+            canvas.pixels[idx],
+            canvas.pixels[idx + 1],
+            canvas.pixels[idx + 2],
+            canvas.pixels[idx + 3],
+        )
+    }
+
+    #[test]
+    fn directional_arrow_renders_360_down_right_and_up_left() {
+        // 1. Arrow pointing down-right via fallback rect bottom-right (end == None).
+        let mut c_dr = Canvas::new(200, 200, 1.0);
+        let arrow_dr = Ink::new(
+            InkShape::Arrow,
+            Rect::new(30.0, 30.0, 100.0, 100.0),
+            palette::CANOPY.light,
+            0.0,
+            None,
+        );
+        render_ink_layer(&mut c_dr, &[arrow_dr], Point::ZERO, 0.0);
+        // Shaft midpoint (80, 80) and arrowhead tip (130, 130) must be painted.
+        assert!(alpha_at(&c_dr, 80, 80) > 180, "down-right arrow shaft must paint");
+        assert!(alpha_at(&c_dr, 128, 128) > 180, "down-right arrowhead must paint");
+        // Region behind start (15, 15) must remain empty.
+        assert_eq!(alpha_at(&c_dr, 15, 15), 0);
+
+        // 2. Arrow pointing up-left via explicit `end`.
+        let mut c_ul = Canvas::new(200, 200, 1.0);
+        let mut arrow_ul = Ink::new(
+            InkShape::Arrow,
+            Rect::new(150.0, 150.0, 10.0, 10.0),
+            palette::SKY.light,
+            0.0,
+            None,
+        );
+        arrow_ul.end = Some(Point::new(50.0, 50.0));
+        render_ink_layer(&mut c_ul, &[arrow_ul], Point::ZERO, 0.0);
+        // Shaft midpoint (100, 100) and arrowhead near tip (52, 52) must be painted.
+        assert!(alpha_at(&c_ul, 100, 100) > 180, "up-left arrow shaft must paint");
+        assert!(alpha_at(&c_ul, 52, 52) > 180, "up-left arrowhead must paint");
+        // Tip extends into (50, 50) without leaking past it to (35, 35).
+        assert_eq!(alpha_at(&c_ul, 35, 35), 0);
+    }
+
+    #[test]
+    fn rect_with_floating_label_pill_and_numbered_step_badge_render() {
+        let mut canvas = Canvas::new(260, 160, 1.0);
+        let mut rect_ink = Ink::new(
+            InkShape::Rect,
+            Rect::new(40.0, 60.0, 140.0, 60.0),
+            palette::CANOPY.light,
+            0.0,
+            None,
+        );
+        rect_ink.text = Some("Click Submit".to_string());
+        render_ink_layer(&mut canvas, &[rect_ink], Point::ZERO, 0.0);
+
+        // Floating pill badge anchored above top-left of rect (y in ~30..54, x >= 40).
+        assert!(
+            alpha_at(&canvas, 60, 42) > 200,
+            "floating label pill above Rect top-left must render opaquely"
+        );
+
+        // Numbered step prefix ("#1 " / "1.") draws Canopy orange circle badge beside text.
+        let mut step_canvas = Canvas::new(260, 120, 1.0);
+        let mut label = Ink::new(
+            InkShape::Text,
+            Rect::new(20.0, 20.0, 220.0, 60.0),
+            palette::SKY.light,
+            0.0,
+            None,
+        );
+        label.text = Some("1. Open Settings".to_string());
+        render_ink_layer(&mut step_canvas, &[label], Point::ZERO, 0.0);
+
+        let metrics = measure_ink_pill("1. Open Settings", typography::HEADLINE);
+        let pill = anchor_text_pill(
+            Rect::new(20.0, 20.0, 220.0, 60.0),
+            metrics.width,
+            metrics.height,
+            260.0,
+            120.0,
+        );
+        let badge_cx = (pill.x + 6.0 + metrics.badge_d * 0.5).round() as u32;
+        let badge_cy = pill.mid_y().round() as u32;
+        // Sample inside the Canopy orange circle (just off-center to avoid white digit stroke).
+        let (r, _g, b, a) = rgb_at(&step_canvas, badge_cx + 4, badge_cy);
+        assert!(a > 200, "step badge circle must be opaque");
+        assert!(r > b + 80, "step badge circle must be Canopy orange, got r={r} b={b}");
+    }
+
+    #[test]
+    fn measure_text_gives_cjk_wide_advance() {
+        let size = 14.0;
+        assert!((measure_text("中文", size) - 2.0 * 0.95 * size).abs() < 1e-6);
+        assert!((measure_text("あいう", size) - 3.0 * 0.95 * size).abs() < 1e-6);
+        assert!((measure_text("한글", size) - 2.0 * 0.95 * size).abs() < 1e-6);
+        assert!((measure_text("Ａ", size) - 0.95 * size).abs() < 1e-6);
+    }
 }

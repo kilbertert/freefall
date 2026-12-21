@@ -853,6 +853,22 @@ pub const DECIDER_PRESETS: [(&str, &str); 4] = [
     ("openai-decisions:default", "OpenAI Decisions"),
 ];
 
+/// Popular 1-click planner model preset chips for a given provider name.
+pub fn model_presets_for_provider(provider: &str) -> &'static [&'static str] {
+    let trimmed = provider.trim();
+    if trimmed.eq_ignore_ascii_case("Gemini") {
+        &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.1-flash-lite"]
+    } else if trimmed.eq_ignore_ascii_case("OpenAI") {
+        &["gpt-6-luna", "gpt-5.4-mini", "o4-mini"]
+    } else if trimmed.eq_ignore_ascii_case("Anthropic") {
+        &["claude-sonnet-4-6", "claude-haiku-4-5", "claude-opus-4-6"]
+    } else if trimmed.eq_ignore_ascii_case("Ollama") || trimmed.eq_ignore_ascii_case("Local") {
+        &["qwen2.5-vl:7b", "llama3.2-vision"]
+    } else {
+        &[]
+    }
+}
+
 /// Codex CLI / ChatGPT plan sign-in status (`ChatGPTPlan.SignIn`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatGptSignIn {
@@ -3218,6 +3234,15 @@ impl SettingsState {
                     .unwrap_or(0);
                 self.apply(SettingsAction::SetPrivateApp(choices[idx].clone()))
             }
+            "models:decider" => {
+                self.focus_field(None);
+                let next = if self.decider_model.eq_ignore_ascii_case("local") {
+                    String::new()
+                } else {
+                    "local".to_string()
+                };
+                self.apply(SettingsAction::SetDeciderModel(next))
+            }
             "models:decider_model" => {
                 self.focus_field(Some(SettingsTextField::DeciderModel));
                 Vec::new()
@@ -3261,9 +3286,25 @@ impl SettingsState {
             }
             "privacy:confirm_remove_notes" => self.apply(SettingsAction::ConfirmRemoveAppNotes),
             "privacy:cancel_remove_notes" => self.apply(SettingsAction::CancelRemoveAppNotes),
+            "voice:cancel_download" => {
+                self.focus_field(None);
+                self.apply(SettingsAction::CancelSpeechDownload)
+            }
             "shortcuts:reset_defaults" => self.apply(SettingsAction::RestoreDefaultShortcuts),
             other => {
                 self.focus_field(None);
+                if let Some(preset) = other.strip_prefix("models:preset:") {
+                    return self.apply(SettingsAction::SetModel(preset.to_string()));
+                }
+                if let Some(model_id) = other.strip_prefix("voice:select_model:") {
+                    return self.apply(SettingsAction::SelectSpeechModel(model_id.to_string()));
+                }
+                if let Some(model_id) = other.strip_prefix("voice:download_model:") {
+                    return self.apply(SettingsAction::DownloadSpeechModel(model_id.to_string()));
+                }
+                if let Some(model_id) = other.strip_prefix("voice:remove_model:") {
+                    return self.apply(SettingsAction::RemoveSpeechModel(model_id.to_string()));
+                }
                 if let Some(slug) = other.strip_prefix("pane:")
                     && let Some(pane) = SettingsPane::ALL.into_iter().find(|p| p.slug() == slug)
                 {
@@ -3471,8 +3512,15 @@ pub fn sample_settings_state(pane: SettingsPane) -> SettingsState {
 
 /// Renders a crisp `700x520` Settings RGBA image and returns its layout hit-regions.
 pub fn render_settings_rgba(state: &SettingsState, theme: ThemeMode) -> (RgbaImage, SettingsLayout) {
+    render_settings_rgba_scaled(state, theme, 1.0)
+}
+
+/// Renders a HiDPI Settings RGBA image at `scale` (clamped to `1.0..=4.0`) while keeping
+/// `SettingsLayout` (`HitRegion`s and `content_height`) in logical `700x520` DIPs.
+pub fn render_settings_rgba_scaled(state: &SettingsState, theme: ThemeMode, scale: f32) -> (RgbaImage, SettingsLayout) {
+    let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
     let p = Palette::for_theme(theme);
-    let mut canvas = Canvas::new(SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT, p.form_backdrop);
+    let mut canvas = Canvas::new_scaled(SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT, scale, p.form_backdrop);
     let mut layout = SettingsLayout::default();
 
     let w = SETTINGS_WINDOW_WIDTH as f32;
@@ -4294,7 +4342,9 @@ fn draw_models_pane(
 ) -> f32 {
     // 1. Planner, Decision & Live Models
     y = draw_section_header(c, p, x, y, "Models");
-    let card1 = Rect::new(x, y, w, 166.0);
+    let presets = model_presets_for_provider(&s.provider);
+    let card1_h = if presets.is_empty() { 166.0 } else { 190.0 };
+    let card1 = Rect::new(x, y, w, card1_h);
     draw_card_frame(c, p, card1);
     let mut ry = y + 8.0;
     c.draw_text(
@@ -4328,7 +4378,62 @@ fn draw_models_pane(
         rect: model_rect,
     });
 
-    ry += 29.0;
+    if !presets.is_empty() {
+        ry += 28.0;
+        c.draw_text(
+            x + 12.0,
+            ry + 4.0,
+            "Presets",
+            type_scale::CAPTION,
+            FontWeight::Medium,
+            false,
+            p.ink3,
+        );
+        let mut cx = x + 70.0;
+        let max_right = x + w - 12.0;
+        let chip_sz = 10.0;
+        let chip_h = 19.0;
+        for &preset in presets {
+            let is_active = s.model == preset;
+            let weight = if is_active {
+                FontWeight::Semibold
+            } else {
+                FontWeight::Medium
+            };
+            let tw = measure_text(preset, chip_sz, weight, false);
+            let avail = max_right - cx;
+            if avail < 28.0 {
+                break;
+            }
+            let chip_w = (tw + 14.0).min(avail);
+            let chip_rect = Rect::new(cx, ry, chip_w, chip_h);
+            if is_active {
+                c.fill_rounded_rect(chip_rect, chip_h * 0.5, p.canopy_soft);
+                c.stroke_rounded_rect(chip_rect, chip_h * 0.5, 1.0, p.canopy);
+            } else {
+                c.fill_rounded_rect(chip_rect, chip_h * 0.5, p.surface_sunken);
+                c.stroke_rounded_rect(chip_rect, chip_h * 0.5, 0.8, p.hairline_strong);
+            }
+            c.draw_text_truncated(
+                chip_rect.x + 7.0,
+                chip_rect.y + (chip_h - chip_sz) * 0.5,
+                (chip_rect.w - 14.0).max(8.0),
+                preset,
+                chip_sz,
+                weight,
+                false,
+                if is_active { p.canopy } else { p.ink2 },
+            );
+            layout.hit_regions.push(HitRegion {
+                id: format!("models:preset:{preset}"),
+                rect: chip_rect,
+            });
+            cx += chip_w + 6.0;
+        }
+        ry += 25.0;
+    } else {
+        ry += 29.0;
+    }
     c.draw_text_truncated(
         x + 12.0,
         ry,
@@ -4352,12 +4457,25 @@ fn draw_models_pane(
         false,
         p.ink,
     );
+    let decider_picker_label = if s.decider_model.is_empty() {
+        "Default"
+    } else if s.decider_model.eq_ignore_ascii_case("local") {
+        "local"
+    } else {
+        "Custom"
+    };
+    let decider_picker = Rect::new(x + 158.0, ry, 92.0, 22.0);
+    c.draw_picker(decider_picker, decider_picker_label, p);
+    layout.hit_regions.push(HitRegion {
+        id: "models:decider".into(),
+        rect: decider_picker,
+    });
     let decider_label = if s.decider_model.is_empty() {
         "Default (OpenAI Decisions / local)"
     } else {
         s.decider_model.as_str()
     };
-    let decider_rect = Rect::new(x + 158.0, ry, w - 170.0, 22.0);
+    let decider_rect = Rect::new(x + 256.0, ry, w - 268.0, 22.0);
     let decider_focused = s.focused_field == Some(SettingsTextField::DeciderModel);
     c.draw_text_field_interactive(
         decider_rect,
@@ -5494,16 +5612,25 @@ pub(crate) enum GlyphBadgeStatus {
     Failed,
 }
 
-/// Pure-Rust anti-aliased 2D drawing canvas.
+/// Pure-Rust anti-aliased 2D drawing canvas (logical DIPs rasterized at `scale`).
 pub(crate) struct Canvas {
     width: u32,
     height: u32,
+    scale: f32,
     pixels: Vec<u8>,
     clip: Option<Rect>,
 }
 
 impl Canvas {
+    #[allow(dead_code)]
     pub fn new(width: u32, height: u32, bg: Rgba) -> Self {
+        Self::new_scaled(width, height, 1.0, bg)
+    }
+
+    pub fn new_scaled(logical_width: u32, logical_height: u32, scale: f32, bg: Rgba) -> Self {
+        let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
+        let width = ((logical_width as f32) * scale).round().max(1.0) as u32;
+        let height = ((logical_height as f32) * scale).round().max(1.0) as u32;
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         let fill = [bg.r, bg.g, bg.b, bg.a];
         for px in pixels.chunks_exact_mut(4) {
@@ -5512,6 +5639,7 @@ impl Canvas {
         Self {
             width,
             height,
+            scale,
             pixels,
             clip: None,
         }
@@ -5526,7 +5654,8 @@ impl Canvas {
     }
 
     pub fn set_clip(&mut self, clip: Option<Rect>) {
-        self.clip = clip;
+        let s = self.scale;
+        self.clip = clip.map(|r| Rect::new(r.x * s, r.y * s, r.w * s, r.h * s));
     }
 
     #[inline]
@@ -5600,6 +5729,11 @@ impl Canvas {
         if w <= 0.0 || h <= 0.0 || color.a == 0 {
             return;
         }
+        let s = self.scale;
+        let x = x * s;
+        let y = y * s;
+        let w = w * s;
+        let h = h * s;
         let (x0, y0, x1, y1) = self.clip_bounds(
             x.floor() as i32,
             y.floor() as i32,
@@ -5645,7 +5779,9 @@ impl Canvas {
         if r.w <= 0.0 || r.h <= 0.0 || color.a == 0 {
             return;
         }
-        let rad = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+        let s = self.scale;
+        let r = Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
+        let rad = (rad * s).min(r.w * 0.5).min(r.h * 0.5).max(0.0);
         let cx = r.x + r.w * 0.5;
         let cy = r.y + r.h * 0.5;
         let hx = r.w * 0.5 - rad;
@@ -5731,8 +5867,10 @@ impl Canvas {
         if r.w <= 0.0 || r.h <= 0.0 || color.a == 0 {
             return;
         }
-        let rad = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
-        let half = stroke_w * 0.5;
+        let s = self.scale;
+        let r = Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
+        let rad = (rad * s).min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+        let half = stroke_w * s * 0.5;
         let cx = r.x + r.w * 0.5;
         let cy = r.y + r.h * 0.5;
         let hx = r.w * 0.5 - rad;
@@ -5786,6 +5924,10 @@ impl Canvas {
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, rad: f32, color: Rgba) {
+        let s = self.scale;
+        let cx = cx * s;
+        let cy = cy * s;
+        let rad = rad * s;
         let (x0, y0, x1, y1) = self.clip_bounds(
             (cx - rad - 1.0).floor() as i32,
             (cy - rad - 1.0).floor() as i32,
@@ -5808,7 +5950,11 @@ impl Canvas {
     }
 
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, rad: f32, stroke_w: f32, color: Rgba) {
-        let half = stroke_w * 0.5;
+        let s = self.scale;
+        let cx = cx * s;
+        let cy = cy * s;
+        let rad = rad * s;
+        let half = stroke_w * s * 0.5;
         let pad = rad + half + 1.5;
         let (x0, y0, x1, y1) = self.clip_bounds(
             (cx - pad).floor() as i32,
@@ -5832,7 +5978,12 @@ impl Canvas {
     }
 
     pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, stroke_w: f32, color: Rgba) {
-        let half = stroke_w * 0.5;
+        let s = self.scale;
+        let x0 = x0 * s;
+        let y0 = y0 * s;
+        let x1 = x1 * s;
+        let y1 = y1 * s;
+        let half = stroke_w * s * 0.5;
         let pad = half + 1.5;
         let (min_x, min_y, max_x, max_y) = self.clip_bounds(
             (x0.min(x1) - pad).floor() as i32,
@@ -5858,13 +6009,17 @@ impl Canvas {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        let rad = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+        let s = self.scale;
+        let r = Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
+        let rad = (rad * s).min(r.w * 0.5).min(r.h * 0.5).max(0.0);
         let cx = r.x + r.w * 0.5;
         let cy = r.y + r.h * 0.5;
         let hx = r.w * 0.5 - rad;
         let hy = r.h * 0.5 - rad;
         let bg = p.hold.with_alpha(0.25);
         let stripe = p.hold;
+        let pitch = 5.0 * s;
+        let half_stripe = 0.75 * s;
         let (x0, y0, x1, y1) = self.clip_bounds(
             (r.x - 1.0).floor() as i32,
             (r.y - 1.0).floor() as i32,
@@ -5886,11 +6041,11 @@ impl Canvas {
                     continue;
                 }
                 self.blend_px_unclipped(px, py, bg, mask);
-                // Crisp 45-degree amber stripes spaced every 5 px
-                let u = ((fx - r.x) + (fy - r.y)).rem_euclid(5.0);
-                let sd = u.min(5.0 - u);
+                // Crisp 45-degree amber stripes spaced every 5 logical px
+                let u = ((fx - r.x) + (fy - r.y)).rem_euclid(pitch);
+                let sd = u.min(pitch - u);
                 let perp = sd * std::f32::consts::FRAC_1_SQRT_2;
-                let line_cov = (0.75 - perp + 0.35).clamp(0.0, 1.0);
+                let line_cov = (half_stripe - perp + 0.35).clamp(0.0, 1.0);
                 if line_cov > 0.0 {
                     self.blend_px_unclipped(px, py, stripe, mask * line_cov);
                 }
@@ -5900,23 +6055,28 @@ impl Canvas {
 
     /// Exact Canopy DropMark teardrop (§2.4: tip `(3,3)`, circle center `(16,16)` r=`9` in 28×28 box).
     pub fn draw_drop_mark(&mut self, x: f32, y: f32, size: f32, p: &Palette) {
-        let scale = size / 28.0;
+        let ds = self.scale;
+        let logical_scale = size / 28.0;
+        let px_x = x * ds;
+        let px_y = y * ds;
+        let px_size = size * ds;
+        let px_scale = px_size / 28.0;
         let (x0, y0, x1, y1) = self.clip_bounds(
-            (x - 1.0).floor() as i32,
-            (y - 1.0).floor() as i32,
-            (x + size + 1.0).ceil() as i32,
-            (y + size + 1.0).ceil() as i32,
+            (px_x - 1.0).floor() as i32,
+            (px_y - 1.0).floor() as i32,
+            (px_x + px_size + 1.0).ceil() as i32,
+            (px_y + px_size + 1.0).ceil() as i32,
         );
         if x0 >= x1 || y0 >= y1 {
             return;
         }
         for py in y0..y1 {
-            let ly = (py as f32 + 0.5 - y) / scale;
+            let ly = (py as f32 + 0.5 - px_y) / px_scale;
             for px in x0..x1 {
-                let lx = (px as f32 + 0.5 - x) / scale;
+                let lx = (px as f32 + 0.5 - px_x) / px_scale;
                 let d_circle = fast_hypot(lx - 16.0, ly - 16.0) - 9.0;
                 let d_tri = sd_triangle(lx, ly, (3.0, 3.0), (18.43, 7.34), (7.34, 18.43));
-                let d = d_circle.min(d_tri) * scale;
+                let d = d_circle.min(d_tri) * px_scale;
                 if d < 0.6 {
                     let t = ((lx + ly) / 56.0).clamp(0.0, 1.0);
                     let col = if t < 0.5 {
@@ -5926,17 +6086,17 @@ impl Canvas {
                     };
                     self.blend_px_unclipped(px, py, col, (0.5 - d).clamp(0.0, 1.0));
                 }
-                let border = (d + 0.5).abs() - 0.55;
+                let border = (d + 0.5 * ds).abs() - 0.55 * ds;
                 if border < 0.5 {
                     self.blend_px_unclipped(px, py, Rgba::WHITE.with_alpha(0.9), (0.5 - border).clamp(0.0, 1.0));
                 }
             }
         }
-        // Subtle specular highlight
+        // Subtle specular highlight (logical coords: fill_circle applies self.scale)
         self.fill_circle(
-            x + 12.5 * scale,
-            y + 12.5 * scale,
-            2.8 * scale,
+            x + 12.5 * logical_scale,
+            y + 12.5 * logical_scale,
+            2.8 * logical_scale,
             Rgba::WHITE.with_alpha(0.32),
         );
     }
@@ -6390,6 +6550,50 @@ impl Canvas {
         if color.a == 0 {
             return;
         }
+        let s = self.scale;
+        let x = x * s;
+        let y = y * s;
+        let size = size * s;
+        #[cfg(windows)]
+        if !ch.is_ascii()
+            && !matches!(
+                ch,
+                '\u{2019}'
+                    | '\u{2018}'
+                    | '\u{2013}'
+                    | '\u{2014}'
+                    | '\u{2026}'
+                    | '\u{201C}'
+                    | '\u{201D}'
+                    | '→'
+                    | '·'
+                    | '•'
+                    | '×'
+                    | '✓'
+            )
+            && let Some(glyph) = crate::win::font::rasterize_glyph(
+                ch,
+                size.round().max(8.0) as u32,
+                weight == FontWeight::Semibold,
+                mono,
+            )
+        {
+            let ox = x.round() as i32;
+            let oy = y.round() as i32;
+            let gw = glyph.width as i32;
+            let gh = glyph.height as i32;
+            let (min_x, min_y, max_x, max_y) = self.clip_bounds(ox, oy, ox + gw, oy + gh);
+            for py in min_y..max_y {
+                let row = ((py - oy) as usize) * (glyph.width as usize);
+                for px in min_x..max_x {
+                    let cov = glyph.alpha[row + (px - ox) as usize] as f32 / 255.0;
+                    if cov > 0.004 {
+                        self.blend_px_unclipped(px, py, color, cov);
+                    }
+                }
+            }
+            return;
+        }
         let scale = size / 10.0;
         let gw = glyph_advance(ch, size, mono);
         let ox = if mono {
@@ -6464,6 +6668,56 @@ impl Canvas {
     }
 }
 
+/// Returns true for CJK wide characters (Han, Kana, Hangul, CJK punctuation, fullwidth forms).
+pub(crate) fn is_cjk_wide(ch: char) -> bool {
+    // Note: `\u{2E80}..=\u{9FFF}` includes CJK Radicals, CJK Punctuation (`\u{3000}..=\u{303F}`),
+    // Hiragana/Katakana (`\u{3040}..=\u{30FF}`), Bopomofo, and CJK Unified Ideographs.
+    matches!(
+        ch,
+        '\u{2E80}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+/// Closing punctuation that should not start a new wrapped line (CJK kinsoku).
+fn is_cjk_closing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '！' | '？' | '；' | '：' | '）' | '、' | '】' | '》' | '”' | '」' | '』' | '’'
+    )
+}
+
+fn split_cjk_wrap_units(word: &str) -> Vec<String> {
+    if !word.chars().any(is_cjk_wide) {
+        return vec![word.to_string()];
+    }
+    let mut units: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    for ch in word.chars() {
+        if is_cjk_wide(ch) {
+            if !ascii_buf.is_empty() {
+                units.push(std::mem::take(&mut ascii_buf));
+            }
+            if is_cjk_closing_punct(ch)
+                && let Some(prev) = units.last_mut()
+            {
+                prev.push(ch);
+            } else {
+                units.push(ch.to_string());
+            }
+        } else {
+            ascii_buf.push(ch);
+        }
+    }
+    if !ascii_buf.is_empty() {
+        units.push(ascii_buf);
+    }
+    units
+}
+
 pub(crate) fn measure_text(text: &str, size: f32, _weight: FontWeight, mono: bool) -> f32 {
     text.chars().map(|ch| glyph_advance(ch, size, mono)).sum()
 }
@@ -6476,22 +6730,34 @@ pub(crate) fn wrap_lines(
     weight: FontWeight,
     mono: bool,
 ) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{current} {word}")
-        };
-        if measure_text(&candidate, size, weight, mono) <= max_w || current.is_empty() {
-            current = candidate;
-        } else {
-            lines.push(current);
-            if lines.len() >= max_lines {
-                return lines;
+        let units = split_cjk_wrap_units(word);
+        for (idx, unit) in units.into_iter().enumerate() {
+            let needs_space = idx == 0 && !current.is_empty();
+            let candidate = if current.is_empty() {
+                unit.clone()
+            } else if needs_space {
+                format!("{current} {unit}")
+            } else {
+                format!("{current}{unit}")
+            };
+            if measure_text(&candidate, size, weight, mono) <= max_w || current.is_empty() {
+                current = candidate;
+            } else if unit.chars().next().is_some_and(is_cjk_closing_punct) {
+                // Never begin a new line with CJK closing punctuation.
+                current = candidate;
+            } else {
+                lines.push(current);
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+                current = unit;
             }
-            current = word.to_string();
         }
     }
     if !current.is_empty() && lines.len() < max_lines {
@@ -6501,6 +6767,9 @@ pub(crate) fn wrap_lines(
 }
 
 fn glyph_advance(ch: char, size: f32, mono: bool) -> f32 {
+    if is_cjk_wide(ch) {
+        return 0.95 * size;
+    }
     let scale = size / 10.0;
     if mono {
         return 6.0 * scale;
@@ -6509,6 +6778,9 @@ fn glyph_advance(ch: char, size: f32, mono: bool) -> f32 {
 }
 
 fn glyph_natural_width(ch: char) -> f32 {
+    if is_cjk_wide(ch) {
+        return 8.35;
+    }
     match ch {
         ' ' => 2.6,
         'i' | 'l' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 1.6,
@@ -7342,5 +7614,134 @@ mod picker_click_tests {
                 "missing hit region {id}"
             );
         }
+    }
+
+    #[test]
+    fn render_settings_rgba_scaled_125_scales_buffer_and_keeps_logical_layout() {
+        let s = sample_settings_state(SettingsPane::Models);
+        let (img1, layout1) = render_settings_rgba(&s, ThemeMode::Light);
+        let (img_hi, layout_hi) = render_settings_rgba_scaled(&s, ThemeMode::Light, 1.25);
+
+        assert_eq!(
+            (img1.width, img1.height),
+            (SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT)
+        );
+        assert_eq!(
+            (img_hi.width, img_hi.height),
+            (
+                (SETTINGS_WINDOW_WIDTH as f32 * 1.25).round() as u32,
+                (SETTINGS_WINDOW_HEIGHT as f32 * 1.25).round() as u32
+            )
+        );
+        assert_eq!(img_hi.pixels.len(), (img_hi.width * img_hi.height * 4) as usize);
+        assert_eq!(layout1.hit_regions, layout_hi.hit_regions);
+        assert!((layout1.content_height - layout_hi.content_height).abs() < f32::EPSILON);
+
+        // Clamp guardrails (below 1.0 -> 1.0, above 4.0 -> 4.0)
+        let (img_low, _) = render_settings_rgba_scaled(&s, ThemeMode::Dark, 0.25);
+        assert_eq!(
+            (img_low.width, img_low.height),
+            (SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT)
+        );
+        let (img_cap, _) = render_settings_rgba_scaled(&s, ThemeMode::Dark, 8.0);
+        assert_eq!(
+            (img_cap.width, img_cap.height),
+            (SETTINGS_WINDOW_WIDTH * 4, SETTINGS_WINDOW_HEIGHT * 4)
+        );
+    }
+
+    #[test]
+    fn cjk_measurement_and_wrap_lines_respect_wide_glyphs_and_closing_punct() {
+        assert!(is_cjk_wide('中'));
+        assert!(is_cjk_wide('あ'));
+        assert!(is_cjk_wide('한'));
+        assert!(is_cjk_wide('，'));
+        assert!(!is_cjk_wide('A'));
+
+        let size = 12.0;
+        let cjk_w = measure_text("你好世界", size, FontWeight::Regular, false);
+        assert!((cjk_w - 4.0 * 0.95 * size).abs() < 0.01);
+
+        let text = "请打开设置页面，检查模型配置并保存更改。";
+        let max_w = 5.0 * 0.95 * size + 1.0; // fits ~5 wide chars per line
+        let lines = wrap_lines(text, max_w, 8, size, FontWeight::Regular, false);
+        assert!(lines.len() >= 3, "expected CJK text to wrap cleanly, got {lines:?}");
+        for line in &lines {
+            let first = line.chars().next().unwrap();
+            assert!(
+                !is_cjk_closing_punct(first),
+                "line must not start with closing punctuation: {line:?} in {lines:?}"
+            );
+        }
+        assert_eq!(lines.concat(), text);
+    }
+
+    #[test]
+    fn clicking_model_preset_chip_and_decider_picker_updates_state_and_emits_effect() {
+        assert_eq!(
+            model_presets_for_provider("Gemini"),
+            &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.1-flash-lite"]
+        );
+        assert_eq!(
+            model_presets_for_provider("OpenAI"),
+            &["gpt-6-luna", "gpt-5.4-mini", "o4-mini"]
+        );
+        assert_eq!(
+            model_presets_for_provider("Anthropic"),
+            &["claude-sonnet-4-6", "claude-haiku-4-5", "claude-opus-4-6"]
+        );
+        assert_eq!(
+            model_presets_for_provider("Ollama"),
+            &["qwen2.5-vl:7b", "llama3.2-vision"]
+        );
+        assert!(model_presets_for_provider("Demo").is_empty());
+
+        let mut s = SettingsState {
+            pane: SettingsPane::Models,
+            provider: "Gemini".into(),
+            model: "gemini-3.1-flash-lite".into(),
+            decider_model: String::new(),
+            ..Default::default()
+        };
+        let (_img, layout) = render_settings_rgba(&s, ThemeMode::Light);
+
+        // Verify no hit-region overlaps among planner controls, preset chips, and decider controls
+        let preset_hit = layout
+            .rect_of("models:preset:gemini-2.5-flash")
+            .expect("models:preset:gemini-2.5-flash hit region must exist");
+        let decider_hit = layout
+            .rect_of("models:decider")
+            .expect("models:decider hit region must exist");
+        let decider_field = layout
+            .rect_of("models:decider_model")
+            .expect("models:decider_model hit region must exist");
+        assert!(decider_hit.right() <= decider_field.x);
+        assert!(preset_hit.bottom() < decider_hit.y);
+
+        // 1-click preset chip sets model and emits BrainSettingsChanged
+        let eff = s.on_mouse_down(
+            preset_hit.x + preset_hit.w * 0.5,
+            preset_hit.y + preset_hit.h * 0.5,
+            &layout,
+        );
+        assert_eq!(s.model, "gemini-2.5-flash");
+        assert!(eff.contains(&SettingsEffect::BrainSettingsChanged));
+
+        // Clicking models:decider cycles "" -> "local" -> ""
+        let eff_d1 = s.on_mouse_down(
+            decider_hit.x + decider_hit.w * 0.5,
+            decider_hit.y + decider_hit.h * 0.5,
+            &layout,
+        );
+        assert_eq!(s.decider_model, "local");
+        assert!(eff_d1.contains(&SettingsEffect::BrainSettingsChanged));
+
+        let eff_d2 = s.on_mouse_down(
+            decider_hit.x + decider_hit.w * 0.5,
+            decider_hit.y + decider_hit.h * 0.5,
+            &layout,
+        );
+        assert_eq!(s.decider_model, "");
+        assert!(eff_d2.contains(&SettingsEffect::BrainSettingsChanged));
     }
 }

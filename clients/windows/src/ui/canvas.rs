@@ -1,5 +1,5 @@
-//! Anti-aliased 2D software canvas, proportional vector font rasterizer,
-//! Canopy iconography, and pure-Rust PNG encoder (zero external crates).
+//! Anti-aliased 2D software canvas, proportional vector font with native
+//! Windows Unicode fallback, Canopy iconography, and pure-Rust PNG encoder.
 //!
 //! Renders crisp RGBA8 buffers at arbitrary DPI scale (`1.0`, `1.25`, `1.5`,
 //! `2.0`, …) for both offline PNG screenshot verification on Linux CI and
@@ -761,17 +761,35 @@ impl Canvas {
         w
     }
 
-    /// Word-wrap `text` to `max_width` DIPs, clamping to at most `max_lines`
+    /// Wrap at word or CJK boundaries to `max_width` DIPs, clamping to at most `max_lines`
     /// lines (appending `…` on the last line if truncated).
     pub fn wrap_text(text: &str, style: TypeStyle, max_width: f32, max_lines: usize) -> Vec<String> {
         if max_width <= 4.0 || max_lines == 0 {
             return Vec::new();
         }
         let mut lines: Vec<String> = Vec::new();
-        for paragraph in text.split('\n') {
+        let mut paragraphs = text.split('\n').peekable();
+        while let Some(paragraph) = paragraphs.next() {
+            if lines.len() == max_lines {
+                break;
+            }
             if paragraph.trim().is_empty() {
-                if !lines.is_empty() && lines.len() < max_lines {
+                if !lines.is_empty() {
                     lines.push(String::new());
+                }
+                continue;
+            }
+            if paragraph.chars().any(is_cjk_wide) {
+                let mut rest = paragraph.trim();
+                while !rest.is_empty() {
+                    let (line, tail) = rest.split_at(cjk_line_end(rest, style, max_width));
+                    rest = tail.trim_start();
+                    let line = line.trim_end();
+                    if lines.len() + 1 == max_lines && (!rest.is_empty() || paragraphs.peek().is_some()) {
+                        lines.push(Self::truncate_tail(&format!("{line}…"), style, max_width));
+                        return lines;
+                    }
+                    lines.push(line.to_owned());
                 }
                 continue;
             }
@@ -932,9 +950,32 @@ impl Canvas {
         }
     }
 
-    /// Rasterize a single vector glyph using minimum-distance SDF across all
-    /// strokes and dots of the glyph (eliminates stroke-junction over-darkening).
+    /// Rasterize at the display DPI while keeping advances independent of it.
     fn draw_glyph(&mut self, x: f32, y: f32, ch: char, adv_dip: f32, style: TypeStyle, color: Color) {
+        #[cfg(windows)]
+        if !is_vector_glyph(ch)
+            && let Some(glyph) = crate::win::font::rasterize_glyph(
+                ch,
+                (style.size * self.scale).round().max(1.0) as u32,
+                is_bold(style),
+                style.family == FontFamily::Mono,
+            )
+        {
+            // Center the hinted cell in the measured advance and em box.
+            let ox = (x * self.scale + (adv_dip * self.scale - glyph.width as f32) * 0.5).round() as i32;
+            let oy = (y * self.scale + (style.size * self.scale - glyph.height as f32) * 0.5).round() as i32;
+            let (left, top, right, bottom) = self.active_clip_px();
+            for py in oy.max(top)..oy.saturating_add(glyph.height as i32).min(bottom) {
+                let row = (py - oy) as usize * glyph.width as usize;
+                for px in ox.max(left)..ox.saturating_add(glyph.width as i32).min(right) {
+                    let coverage = glyph.alpha[row + (px - ox) as usize] as f32 / 255.0;
+                    self.blend_pixel(px, py, color, coverage);
+                }
+            }
+            return;
+        }
+
+        // Minimum-distance SDF across all strokes and dots prevents dark junctions.
         let spec = glyph_spec(ch);
         let mut segs: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(24);
         let mut dots: Vec<(f32, f32, f32)> = Vec::with_capacity(4);
@@ -1418,7 +1459,83 @@ struct GlyphSpec {
     ops: &'static [StrokeOp],
 }
 
+/// Wide script ranges used by both line breaking and Windows font selection.
+pub fn is_cjk_wide(ch: char) -> bool {
+    // The first range includes CJK punctuation, Hiragana and Katakana.
+    matches!(
+        ch,
+        '\u{2E80}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+// A subset of Unicode line breaking (UAX #14): prefer word boundaries,
+// allow breaks on either side of ideographs, and keep closing marks attached.
+fn cjk_line_end(text: &str, style: TypeStyle, max_width: f32) -> usize {
+    let mut width = 0.0;
+    let mut last_break = 0;
+    let mut prev = ' ';
+    let mut spaced = false;
+    for (i, ch) in text.char_indices() {
+        width += glyph_advance(ch, style);
+        if ch.is_whitespace() {
+            // Decide at the next visible character: it may be a closing mark.
+            spaced = true;
+            continue;
+        }
+        let closing = "，。！？；：）、】》」』〉〕〗”’".contains(ch);
+        if !closing && !"（【《「『〈〔〖“‘".contains(prev) && (spaced || is_cjk_wide(prev) || is_cjk_wide(ch))
+        {
+            last_break = i;
+        }
+        if width > max_width {
+            if last_break > 0 {
+                return last_break;
+            }
+            // A word wider than a whole line must split. Always make progress
+            // and let punctuation hang if even one glyph plus its mark won't fit.
+            if i > 0 && !closing {
+                return i;
+            }
+        }
+        prev = ch;
+        spaced = false;
+    }
+    text.len()
+}
+
+fn is_vector_glyph(ch: char) -> bool {
+    ch.is_ascii() || "’‘–—…“”→·•×✓".contains(ch)
+}
+
+#[cfg(windows)]
+fn is_bold(style: TypeStyle) -> bool {
+    matches!(style.weight, FontWeight::Semibold | FontWeight::Bold)
+}
+
 fn glyph_advance(ch: char, style: TypeStyle) -> f32 {
+    if !is_vector_glyph(ch) {
+        #[cfg(windows)]
+        {
+            // Layout stays in DIPs, independent of the current monitor DPI.
+            let height = (style.size * 2.0).round().max(16.0) as u32;
+            if let Some(width) =
+                crate::win::font::advance_width_px(ch, height, is_bold(style), style.family == FontFamily::Mono)
+            {
+                return width / 2.0;
+            }
+            if is_cjk_wide(ch) {
+                return 0.96 * style.size;
+            }
+        }
+        #[cfg(not(windows))]
+        if is_cjk_wide(ch) {
+            return 0.95 * style.size;
+        }
+    }
     let base = match style.family {
         FontFamily::Mono => 0.54,
         FontFamily::Sans => glyph_spec(ch).width + 0.11,
@@ -2017,5 +2134,89 @@ fn glyph_spec(ch: char) -> GlyphSpec {
                 Seg(0.06, BASE, 0.06, 0.20),
             ]
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::TypeScale;
+
+    #[test]
+    fn cjk_width_uses_the_same_script_ranges_for_sans_and_mono() {
+        for ch in "中。あア한，\u{f900}\u{20000}\u{2fa1f}".chars() {
+            assert!(is_cjk_wide(ch));
+            assert!(!is_vector_glyph(ch));
+        }
+        for ch in (0..=127u8).map(char::from).chain("’‘–—…“”→·•×✓".chars()) {
+            assert!(is_vector_glyph(ch));
+            assert!(!is_cjk_wide(ch));
+        }
+        for style in [TypeScale::BODY, TypeScale::MONO_STRONG] {
+            #[cfg(not(windows))]
+            let expected = 0.95 * style.size;
+            #[cfg(windows)]
+            let expected = {
+                let height = (style.size * 2.0) as u32;
+                let mono = style.family == FontFamily::Mono;
+                crate::win::font::advance_width_px('中', height, is_bold(style), mono).unwrap() / 2.0
+            };
+            assert_eq!(Canvas::measure_text("中中", style), expected * 2.0);
+        }
+    }
+
+    #[test]
+    fn wraps_unspaced_chinese_without_dropping_text_or_stranding_punctuation() {
+        let style = TypeScale::BODY;
+        let width = Canvas::measure_text("你好", style);
+        assert_eq!(Canvas::wrap_text("你好世界", style, width, 2), ["你好", "世界"]);
+        for mark in "，。！？；：）、】》”".chars() {
+            let text = format!("你好{mark}世界");
+            let lines = Canvas::wrap_text(&text, style, width, 5);
+            assert_eq!(lines.concat(), text);
+            assert!(lines.iter().all(|line| !line.starts_with(mark)));
+        }
+        let lines = Canvas::wrap_text("你好 ，世界", style, width, 5);
+        assert!(lines.iter().all(|line| !line.starts_with('，')));
+    }
+
+    #[test]
+    fn mixed_text_prefers_breaks_around_latin_words() {
+        let style = TypeScale::BODY;
+        let width = Canvas::measure_text("Freefall", style);
+        assert_eq!(
+            Canvas::wrap_text("打开Freefall窗口", style, width, 3),
+            ["打开", "Freefall", "窗口"]
+        );
+        assert_eq!(Canvas::wrap_text("go now", style, width, 1), ["go now"]);
+    }
+
+    #[test]
+    fn truncates_only_the_last_visible_chinese_line() {
+        let style = TypeScale::BODY;
+        let width = Canvas::measure_text("你好", style);
+        let lines = Canvas::wrap_text("你好世界再见", style, width, 2);
+        assert_eq!(lines, ["你好", "世…"]);
+        assert!(lines.iter().all(|line| Canvas::measure_text(line, style) <= width));
+        assert_eq!(Canvas::truncate_tail("你好世界", style, width), "你…");
+        assert_eq!(Canvas::wrap_text("你好\n世界", style, width, 1), ["你…"]);
+        assert!(Canvas::wrap_text("你好", style, width, 0).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_glyph_masks_respect_the_canvas_clip_and_color_alpha() {
+        let mut canvas = Canvas::new(64.0, 32.0, 1.5);
+        canvas.push_clip(Rect::new(0.0, 0.0, 24.0, 32.0));
+        canvas.draw_text(3.0, 4.0, "中文测试", TypeScale::TITLE, Color::rgba(228, 90, 10, 128));
+        let mut visible = false;
+        for (i, pixel) in canvas.pixels().chunks_exact(4).enumerate() {
+            if pixel[3] != 0 {
+                visible = true;
+                assert!(i % (canvas.width() as usize) < 36);
+                assert!(pixel[3] <= 128);
+            }
+        }
+        assert!(visible);
     }
 }

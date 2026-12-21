@@ -207,6 +207,7 @@ pub struct Client<T: Transport> {
     seq: u32,
     audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    last_sent_state: Option<ClientState>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -254,6 +255,7 @@ impl<T: Transport> Client<T> {
             seq: 0,
             audio_seq: 0,
             frames: VecDeque::new(),
+            last_sent_state: None,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -336,6 +338,13 @@ impl<T: Transport> Client<T> {
 
     fn binding(&self) -> Option<TargetBinding> {
         self.cfg.scope.binding()
+    }
+
+    /// Drawings can fall back to the newest frame; input still requires an exact match.
+    pub fn mapping_for_seq(&self, seq: Option<u32>) -> Option<Mapping> {
+        seq.and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq))
+            .or_else(|| self.frames.back())
+            .map(|(_, m)| *m)
     }
 
     /// Send `session.create` and wait for `session.created`.
@@ -787,17 +796,24 @@ impl<T: Transport> Client<T> {
                 }
             }
             BrainEvent::AxQuery(q) => {
-                // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
+                let mapping = self.mapping_for_seq(None);
+                let (app, elements) = match (&self.cfg.scope, mapping) {
+                    // A query can never override a Private session's binding.
+                    (
+                        CaptureScope::Private {
+                            binding: target, name, ..
+                        },
+                        Some(m),
+                    ) => {
+                        let target = *target;
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                        (Some(name.clone()), privacy::element_table(&tree, target, m.frame).0)
                     }
-                    _ => (Vec::new(), None),
-                };
-                let app = match &self.cfg.scope {
-                    CaptureScope::Private { name, .. } => Some(name.clone()),
-                    CaptureScope::FullScreen { .. } => None,
+                    (CaptureScope::Private { name, .. }, None) => (Some(name.clone()), Vec::new()),
+                    (CaptureScope::FullScreen { .. }, Some(m)) => {
+                        self.b.ax.query_unbound(q.app.as_deref(), m.region, m.frame)?
+                    }
+                    (CaptureScope::FullScreen { .. }, None) => (None, Vec::new()),
                 };
                 self.send(
                     ev::AX_RESULT,
@@ -806,7 +822,7 @@ impl<T: Transport> Client<T> {
                         app,
                         elements,
                         windows: None,
-                        frame,
+                        frame: mapping.map(|m| m.frame),
                     },
                 )?;
             }
@@ -1177,6 +1193,31 @@ impl<T: Transport> Client<T> {
         Ok(d)
     }
 
+    /// Publish changed state only. The pointer stays precise on the wire.
+    pub fn publish_live_state(&mut self) -> Result<bool, String> {
+        if !self.may_talk() {
+            return Err(NOT_OURS.into());
+        }
+        let Some(pointer) = self.b.input.pointer() else {
+            return Ok(false);
+        };
+        let mut state = ClientState::new(self.b.input.held(), None, pointer);
+        state.drive_consent = Some(self.cfg.drive_consent);
+        let binding = self.binding();
+        if let Some(([role, title], app)) = self.b.ax.focused_summary(binding) {
+            // A bound summary already verified the process instance. Use the
+            // session's spelling even if the executable stem differs in case.
+            state.frontmost_app = privacy::frontmost_for_wire(binding, &self.cfg.scope).or(app);
+            state.ax_focus = Some(AxFocus {
+                role,
+                title,
+                context: None,
+                after_cmd: self.results.last().map(|r| r.cmd_id.clone()),
+            });
+        }
+        self.send_snapshot(state, true)
+    }
+
     /// `client.state` with the pointer and held keys. `frontmost` is the
     /// frontmost app instance; only the target's name is ever sent.
     pub fn send_state(
@@ -1195,7 +1236,7 @@ impl<T: Transport> Client<T> {
             frames_held: self.frame_hold.as_ref().map(|(h, _)| h.reason.clone()),
             frames_held_since: self.frame_hold.as_ref().map(|(_, since)| *since),
         };
-        self.send(ev::CLIENT_STATE, &state)
+        self.send_snapshot(state, false).map(|_| ())
     }
 
     /// Send a full `client.state` snapshot (including optional `frontmost_bundle`,
@@ -1203,7 +1244,10 @@ impl<T: Transport> Client<T> {
     /// In Private mode, any `frontmost_app` / `frontmost_bundle` not matching the
     /// bound target app is stripped before sending.
     pub fn send_client_state(&mut self, state: &ClientState) -> Result<(), String> {
-        let mut wire = state.clone();
+        self.send_snapshot(state.clone(), false).map(|_| ())
+    }
+
+    fn send_snapshot(&mut self, mut wire: ClientState, deduplicate: bool) -> Result<bool, String> {
         if wire.frames_held.is_none()
             && let Some((h, since)) = &self.frame_hold
         {
@@ -1216,7 +1260,16 @@ impl<T: Transport> Client<T> {
             wire.frontmost_app = None;
             wire.frontmost_bundle = None;
         }
-        self.send(ev::CLIENT_STATE, &wire)
+        // Explicit state and hold transitions also replace the brain's snapshot.
+        let mut coarse = wire.clone();
+        coarse.pointer.x = (wire.pointer.x / 50.0).round() * 50.0;
+        coarse.pointer.y = (wire.pointer.y / 50.0).round() * 50.0;
+        if deduplicate && self.last_sent_state.as_ref() == Some(&coarse) {
+            return Ok(false);
+        }
+        self.send(ev::CLIENT_STATE, &wire)?;
+        self.last_sent_state = Some(coarse);
+        Ok(true)
     }
 
     /// The CLI prints these once at exit, after releasing input.

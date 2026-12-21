@@ -3395,13 +3395,15 @@ impl OnboardingState {
 struct Canvas {
     width: usize,
     height: usize,
+    scale: f32,
     rgba: Vec<u8>,
 }
 
 impl Canvas {
-    fn new(width: u32, height: u32, bg: [u8; 4]) -> Self {
-        let w = width as usize;
-        let h = height as usize;
+    fn new_scaled(logical_width: u32, logical_height: u32, scale: f32, bg: [u8; 4]) -> Self {
+        let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
+        let w = ((logical_width as f32) * scale).round().max(1.0) as usize;
+        let h = ((logical_height as f32) * scale).round().max(1.0) as usize;
         let mut rgba = vec![0u8; w * h * 4];
         for px in rgba.chunks_exact_mut(4) {
             px.copy_from_slice(&bg);
@@ -3409,6 +3411,7 @@ impl Canvas {
         Self {
             width: w,
             height: h,
+            scale,
             rgba,
         }
     }
@@ -3438,6 +3441,8 @@ impl Canvas {
     }
 
     fn fill_rect(&mut self, r: Rect, color: [u8; 4]) {
+        let s = self.scale;
+        let r = Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
         let x0 = (r.x.floor() as i32).max(0);
         let y0 = (r.y.floor() as i32).max(0);
         let x1 = ((r.x + r.w).ceil() as i32).min(self.width as i32);
@@ -3450,6 +3455,8 @@ impl Canvas {
     }
 
     fn fill_vertical_gradient(&mut self, r: Rect, stops: [u32; 4]) {
+        let s = self.scale;
+        let r = Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
         let x0 = (r.x.floor() as i32).max(0);
         let y0 = (r.y.floor() as i32).max(0);
         let x1 = ((r.x + r.w).ceil() as i32).min(self.width as i32);
@@ -3489,6 +3496,9 @@ impl Canvas {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
+        let s = self.scale;
+        let r = Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
+        let radius = radius * s;
         let x0 = (r.x.floor() as i32 - 1).max(0);
         let y0 = (r.y.floor() as i32 - 1).max(0);
         let x1 = ((r.x + r.w).ceil() as i32 + 1).min(self.width as i32);
@@ -3508,6 +3518,10 @@ impl Canvas {
         if r.w <= 0.0 || r.h <= 0.0 || width <= 0.0 {
             return;
         }
+        let s = self.scale;
+        let r = Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
+        let radius = radius * s;
+        let width = width * s;
         let pad = width.ceil() as i32 + 2;
         let x0 = (r.x.floor() as i32 - pad).max(0);
         let y0 = (r.y.floor() as i32 - pad).max(0);
@@ -3526,7 +3540,10 @@ impl Canvas {
     }
 
     fn fill_shadow(&mut self, r: Rect, radius: f32, dy: f32, spread: f32, alpha: u8) {
-        let sr = Rect::new(r.x, r.y + dy, r.w, r.h);
+        let s = self.scale;
+        let sr = Rect::new(r.x * s, (r.y + dy) * s, r.w * s, r.h * s);
+        let radius = radius * s;
+        let spread = spread * s;
         let pad = spread.ceil() as i32 + 2;
         let x0 = (sr.x.floor() as i32 - pad).max(0);
         let y0 = (sr.y.floor() as i32 - pad).max(0);
@@ -3545,6 +3562,10 @@ impl Canvas {
     }
 
     fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
+        let s = self.scale;
+        let cx = cx * s;
+        let cy = cy * s;
+        let r = r * s;
         let x0 = ((cx - r).floor() as i32 - 1).max(0);
         let y0 = ((cy - r).floor() as i32 - 1).max(0);
         let x1 = ((cx + r).ceil() as i32 + 1).min(self.width as i32);
@@ -3561,6 +3582,11 @@ impl Canvas {
     }
 
     fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, width: f32, color: [u8; 4]) {
+        let s = self.scale;
+        let cx = cx * s;
+        let cy = cy * s;
+        let r = r * s;
+        let width = width * s;
         let pad = width.ceil() as i32 + 2;
         let x0 = ((cx - r).floor() as i32 - pad).max(0);
         let y0 = ((cy - r).floor() as i32 - pad).max(0);
@@ -3579,6 +3605,12 @@ impl Canvas {
     }
 
     fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: [u8; 4]) {
+        let s = self.scale;
+        let x0 = x0 * s;
+        let y0 = y0 * s;
+        let x1 = x1 * s;
+        let y1 = y1 * s;
+        let width = width * s;
         let pad = width.ceil() as i32 + 2;
         let min_x = (x0.min(x1).floor() as i32 - pad).max(0);
         let max_x = (x0.max(x1).ceil() as i32 + pad).min(self.width as i32);
@@ -3615,13 +3647,17 @@ impl Canvas {
     }
 
     /// Draws the exact Freefall Companion Drop teardrop (`tip=(3,3)`, circle `(16,16)` r=9).
-    fn draw_buddy_drop(&mut self, origin_x: f32, origin_y: f32, scale: f32, state: BuddyVisualState) {
-        let size = 28.0 * scale;
-        let pad = (6.0 * scale).ceil() as i32;
-        let x0 = (origin_x.floor() as i32 - pad).max(0);
-        let y0 = (origin_y.floor() as i32 - pad).max(0);
-        let x1 = ((origin_x + size).ceil() as i32 + pad).min(self.width as i32);
-        let y1 = ((origin_y + size).ceil() as i32 + pad).min(self.height as i32);
+    fn draw_buddy_drop(&mut self, origin_x: f32, origin_y: f32, drop_scale: f32, state: BuddyVisualState) {
+        let ds = self.scale;
+        let px_origin_x = origin_x * ds;
+        let px_origin_y = origin_y * ds;
+        let px_scale = drop_scale * ds;
+        let size = 28.0 * px_scale;
+        let pad = (6.0 * px_scale).ceil() as i32;
+        let x0 = (px_origin_x.floor() as i32 - pad).max(0);
+        let y0 = (px_origin_y.floor() as i32 - pad).max(0);
+        let x1 = ((px_origin_x + size).ceil() as i32 + pad).min(self.width as i32);
+        let y1 = ((px_origin_y + size).ceil() as i32 + pad).min(self.height as i32);
 
         let top = hex_rgba(ObPalette::CANOPY_HI, 255);
         let mid = hex_rgba(ObPalette::CANOPY, 255);
@@ -3662,8 +3698,8 @@ impl Canvas {
         // Soft glow beneath the Drop
         for y in y0..y1 {
             for x in x0..x1 {
-                let ux = (x as f32 + 0.5 - origin_x) / scale;
-                let uy = (y as f32 + 0.5 - origin_y - 3.5 * scale) / scale;
+                let ux = (x as f32 + 0.5 - px_origin_x) / px_scale;
+                let uy = (y as f32 + 0.5 - px_origin_y - 3.5 * px_scale) / px_scale;
                 let d = sd_drop(ux, uy);
                 if d < 5.0 {
                     let t = (1.0 - d.max(0.0) / 5.0).powf(2.0);
@@ -3675,9 +3711,9 @@ impl Canvas {
         // Teardrop body + white border + diagonal specular highlight
         for y in y0..y1 {
             for x in x0..x1 {
-                let ux = (x as f32 + 0.5 - origin_x) / scale;
-                let uy = (y as f32 + 0.5 - origin_y) / scale;
-                let d = sd_drop(ux, uy) * scale;
+                let ux = (x as f32 + 0.5 - px_origin_x) / px_scale;
+                let uy = (y as f32 + 0.5 - px_origin_y) / px_scale;
+                let d = sd_drop(ux, uy) * px_scale;
                 let body_cov = (0.5 - d).clamp(0.0, 1.0);
                 if body_cov > 0.0 {
                     let gt = ((ux + uy) / 50.0).clamp(0.0, 1.0);
@@ -3700,7 +3736,7 @@ impl Canvas {
                         self.blend_pixel(x, y, [255, 255, 255, 90], body_cov);
                     }
                 }
-                let border_d = d.abs() - 0.8 * scale;
+                let border_d = d.abs() - 0.8 * px_scale;
                 let border_cov = (0.5 - border_d).clamp(0.0, 1.0);
                 if border_cov > 0.0 {
                     self.blend_pixel(x, y, [255, 255, 255, 242], border_cov);
@@ -3708,21 +3744,22 @@ impl Canvas {
             }
         }
 
-        let cx = origin_x + 16.0 * scale;
-        let cy = origin_y + 16.0 * scale;
+        // Logical coords below: stroke_circle, draw_check, and draw_line apply self.scale.
+        let cx = origin_x + 16.0 * drop_scale;
+        let cy = origin_y + 16.0 * drop_scale;
         match state {
             BuddyVisualState::Done => {
-                self.stroke_circle(cx, cy, 12.0 * scale, 1.8 * scale, hex_rgba(0x1FA971, 140));
-                self.draw_check(cx, cy, 8.0 * scale, 2.0 * scale, [255, 255, 255, 255]);
+                self.stroke_circle(cx, cy, 12.0 * drop_scale, 1.8 * drop_scale, hex_rgba(0x1FA971, 140));
+                self.draw_check(cx, cy, 8.0 * drop_scale, 2.0 * drop_scale, [255, 255, 255, 255]);
             }
             BuddyVisualState::Thinking => {
                 // Subtle sky shimmer band inside thinking Drop
                 self.draw_line(
-                    cx - 4.0 * scale,
-                    cy - 5.0 * scale,
-                    cx + 4.0 * scale,
-                    cy + 5.0 * scale,
-                    3.0 * scale,
+                    cx - 4.0 * drop_scale,
+                    cy - 5.0 * drop_scale,
+                    cx + 4.0 * drop_scale,
+                    cy + 5.0 * drop_scale,
+                    3.0 * drop_scale,
                     [255, 255, 255, 130],
                 );
             }
@@ -3731,35 +3768,109 @@ impl Canvas {
     }
 
     fn draw_text(&mut self, text: &str, x: f32, y: f32, scale: u32, bold: bool, color: [u8; 4]) -> f32 {
-        let mut pen_x = x.round() as i32;
-        let base_y = y.round() as i32;
-        let s = scale.max(1) as i32;
-        let bold_extra = if bold { 1 } else { 0 };
+        let ds = self.scale;
+        let s_u = scale.max(1);
+        let s_f = s_u as f32;
+        if (ds - 1.0).abs() < 1e-4 && text.is_ascii() {
+            let mut pen_x = x.round() as i32;
+            let base_y = y.round() as i32;
+            let s = s_u as i32;
+            let bold_extra = if bold { 1 } else { 0 };
+            for ch in text.chars() {
+                if ch == ' ' {
+                    pen_x += 4 * s;
+                    continue;
+                }
+                let (rows, min_col, width) = glyph_bitmap(ch);
+                for (ry, &row) in rows.iter().enumerate() {
+                    if row == 0 {
+                        continue;
+                    }
+                    for col in min_col..(min_col + width) {
+                        if (row & (1 << (6 - col))) != 0 {
+                            let px = pen_x + (col - min_col) * s;
+                            let py = base_y + ry as i32 * s;
+                            for dy in 0..s {
+                                for dx in 0..(s + bold_extra) {
+                                    self.blend_pixel(px + dx, py + dy, color, 1.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                pen_x += (width + 1) * s + bold_extra;
+            }
+            return (pen_x - x.round() as i32) as f32;
+        }
+
+        let px_scale = s_f * ds;
+        let bold_extra_logical = if bold { 1.0 } else { 0.0 };
+        let bold_extra_px = bold_extra_logical * ds;
+        let base_y_px = y * ds;
+        let mut pen_logical = x;
         for ch in text.chars() {
             if ch == ' ' {
-                pen_x += 4 * s;
+                pen_logical += 4.0 * s_f;
+                continue;
+            }
+            let wide = is_cjk_wide(ch);
+            let adv = if wide {
+                0.95 * (10.0 * s_f)
+            } else {
+                let (_, _, width) = glyph_bitmap(ch);
+                (width + 1) as f32 * s_f + bold_extra_logical
+            };
+            #[cfg(windows)]
+            if !ch.is_ascii()
+                && let Some(glyph) =
+                    crate::win::font::rasterize_glyph(ch, (10.0 * px_scale).round().max(8.0) as u32, bold, false)
+            {
+                let ox = (pen_logical * ds).round() as i32;
+                let oy = base_y_px.round() as i32;
+                let gw = glyph.width as i32;
+                let gh = glyph.height as i32;
+                for py in 0..gh {
+                    let row = (py as usize) * (glyph.width as usize);
+                    for px in 0..gw {
+                        let cov = glyph.alpha[row + px as usize] as f32 / 255.0;
+                        if cov > 0.004 {
+                            self.blend_pixel(ox + px, oy + py, color, cov);
+                        }
+                    }
+                }
+                pen_logical += (glyph.advance_px / ds).max(adv * 0.5);
                 continue;
             }
             let (rows, min_col, width) = glyph_bitmap(ch);
+            let glyph_x_px = if wide {
+                let box_w = width as f32 * px_scale;
+                pen_logical * ds + ((adv * ds - box_w) * 0.5).max(0.0)
+            } else {
+                pen_logical * ds
+            };
             for (ry, &row) in rows.iter().enumerate() {
                 if row == 0 {
                     continue;
                 }
+                let py0 = (base_y_px + ry as f32 * px_scale).round() as i32;
+                let py1 = (base_y_px + (ry + 1) as f32 * px_scale).round().max((py0 + 1) as f32) as i32;
                 for col in min_col..(min_col + width) {
                     if (row & (1 << (6 - col))) != 0 {
-                        let px = pen_x + (col - min_col) * s;
-                        let py = base_y + ry as i32 * s;
-                        for dy in 0..s {
-                            for dx in 0..(s + bold_extra) {
-                                self.blend_pixel(px + dx, py + dy, color, 1.0);
+                        let px0 = (glyph_x_px + (col - min_col) as f32 * px_scale).round() as i32;
+                        let px1 = (glyph_x_px + (col - min_col + 1) as f32 * px_scale + bold_extra_px)
+                            .round()
+                            .max((px0 + 1) as f32) as i32;
+                        for py in py0..py1 {
+                            for px in px0..px1 {
+                                self.blend_pixel(px, py, color, 1.0);
                             }
                         }
                     }
                 }
             }
-            pen_x += (width + 1) * s + bold_extra;
+            pen_logical += adv;
         }
-        (pen_x - x.round() as i32) as f32
+        (pen_logical - x).max(0.0)
     }
 
     fn draw_text_wrapped(&mut self, text: &str, x: f32, y: f32, max_w: f32, style: TextStyle) -> f32 {
@@ -3793,36 +3904,97 @@ impl TextStyle {
         }
     }
 }
-pub fn measure_text(text: &str, scale: u32, bold: bool) -> f32 {
-    let s = scale.max(1) as i32;
-    let bold_extra = if bold { 1 } else { 0 };
-    let mut pen_x = 0i32;
-    for ch in text.chars() {
-        if ch == ' ' {
-            pen_x += 4 * s;
-        } else {
-            let (_, _, width) = glyph_bitmap(ch);
-            pen_x += (width + 1) * s + bold_extra;
-        }
-    }
-    pen_x.max(0) as f32
+/// Returns true for CJK wide characters (Han, Kana, Hangul, CJK punctuation, fullwidth forms).
+pub(crate) fn is_cjk_wide(ch: char) -> bool {
+    // Note: `\u{2E80}..=\u{9FFF}` includes CJK Radicals, CJK Punctuation (`\u{3000}..=\u{303F}`),
+    // Hiragana/Katakana (`\u{3040}..=\u{30FF}`), Bopomofo, and CJK Unified Ideographs.
+    matches!(
+        ch,
+        '\u{2E80}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
 }
 
-/// Word-wraps `text` cleanly so no line exceeds `max_w`.
+/// Closing punctuation that should not begin a new wrapped line (CJK kinsoku).
+fn is_cjk_closing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '！' | '？' | '；' | '：' | '）' | '、' | '】' | '》' | '”' | '」' | '』' | '’'
+    )
+}
+
+fn split_cjk_wrap_units(word: &str) -> Vec<String> {
+    if !word.chars().any(is_cjk_wide) {
+        return vec![word.to_string()];
+    }
+    let mut units: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    for ch in word.chars() {
+        if is_cjk_wide(ch) {
+            if !ascii_buf.is_empty() {
+                units.push(std::mem::take(&mut ascii_buf));
+            }
+            if is_cjk_closing_punct(ch)
+                && let Some(prev) = units.last_mut()
+            {
+                prev.push(ch);
+            } else {
+                units.push(ch.to_string());
+            }
+        } else {
+            ascii_buf.push(ch);
+        }
+    }
+    if !ascii_buf.is_empty() {
+        units.push(ascii_buf);
+    }
+    units
+}
+
+pub fn measure_text(text: &str, scale: u32, bold: bool) -> f32 {
+    let s = scale.max(1) as f32;
+    let bold_extra = if bold { 1.0 } else { 0.0 };
+    let mut pen_x = 0.0_f32;
+    for ch in text.chars() {
+        if ch == ' ' {
+            pen_x += 4.0 * s;
+        } else if is_cjk_wide(ch) {
+            pen_x += 0.95 * (10.0 * s);
+        } else {
+            let (_, _, width) = glyph_bitmap(ch);
+            pen_x += (width + 1) as f32 * s + bold_extra;
+        }
+    }
+    pen_x.max(0.0)
+}
+
+/// Word-wraps `text` cleanly (including CJK character boundaries) so no line exceeds `max_w`.
 pub fn wrap_text(text: &str, max_w: f32, scale: u32, bold: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for para in text.split('\n') {
         let mut current = String::new();
         for word in para.split_whitespace() {
-            if current.is_empty() {
-                current.push_str(word);
-            } else {
-                let candidate = format!("{current} {word}");
-                if measure_text(&candidate, scale, bold) <= max_w {
+            let units = split_cjk_wrap_units(word);
+            for (idx, unit) in units.into_iter().enumerate() {
+                let needs_space = idx == 0 && !current.is_empty();
+                let candidate = if current.is_empty() {
+                    unit.clone()
+                } else if needs_space {
+                    format!("{current} {unit}")
+                } else {
+                    format!("{current}{unit}")
+                };
+                if measure_text(&candidate, scale, bold) <= max_w
+                    || current.is_empty()
+                    || unit.chars().next().is_some_and(is_cjk_closing_punct)
+                {
                     current = candidate;
                 } else {
                     lines.push(current);
-                    current = word.to_string();
+                    current = unit;
                 }
             }
         }
@@ -3953,14 +4125,23 @@ fn glyph_bitmap(ch: char) -> ([u8; 10], i32, i32) {
 /// Builds both the interactive `OnboardingScene` (hit targets + accessibility log)
 /// and optionally paints the exact `720x700` RGBA frame in a single shared layout pass!
 pub fn layout_onboarding(state: &OnboardingState, theme: ThemeMode) -> OnboardingScene {
-    let (scene, _) = build_and_render(state, theme, false);
+    let (scene, _) = build_and_render(state, theme, false, 1.0);
     scene
 }
 
 /// Renders the current onboarding state to a `720x700` RGBA pixel buffer.
 pub fn render_onboarding_rgba(state: &OnboardingState, theme: ThemeMode) -> Vec<u8> {
-    let (_, canvas) = build_and_render(state, theme, true);
-    canvas.expect("canvas produced when paint=true").rgba
+    render_onboarding_rgba_scaled(state, theme, 1.0).2
+}
+
+/// Renders the current onboarding state to a HiDPI RGBA buffer at `scale` (clamped `1.0..=4.0`),
+/// returning `(physical_width, physical_height, rgba_bytes)` while keeping `layout_onboarding` in
+/// logical `720x700` DIPs.
+pub fn render_onboarding_rgba_scaled(state: &OnboardingState, theme: ThemeMode, scale: f32) -> (u32, u32, Vec<u8>) {
+    let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
+    let (_, canvas) = build_and_render(state, theme, true, scale);
+    let c = canvas.expect("canvas produced when paint=true");
+    (c.width as u32, c.height as u32, c.rgba)
 }
 
 /// Renders the current onboarding state to standard PNG bytes (`720x700` RGBA).
@@ -4018,10 +4199,16 @@ impl SceneCollector {
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_and_render(state: &OnboardingState, theme: ThemeMode, paint: bool) -> (OnboardingScene, Option<Canvas>) {
+fn build_and_render(
+    state: &OnboardingState,
+    theme: ThemeMode,
+    paint: bool,
+    scale: f32,
+) -> (OnboardingScene, Option<Canvas>) {
     let w = WINDOW_WIDTH as f32;
     let h = WINDOW_HEIGHT as f32;
-    let mut canvas = paint.then(|| Canvas::new(WINDOW_WIDTH, WINDOW_HEIGHT, ObPalette::SURFACE.rgba(theme)));
+    let mut canvas =
+        paint.then(|| Canvas::new_scaled(WINDOW_WIDTH, WINDOW_HEIGHT, scale, ObPalette::SURFACE.rgba(theme)));
     let mut collector = SceneCollector::new();
 
     let ink = ObPalette::INK.rgba(theme);
@@ -6596,5 +6783,54 @@ mod tests {
         let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
         assert_eq!((w, h), (WINDOW_WIDTH, WINDOW_HEIGHT));
         assert!(bytes.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
+    }
+
+    #[test]
+    fn render_onboarding_rgba_scaled_125_scales_buffer_and_keeps_logical_layout() {
+        let state = OnboardingState::new_first_run();
+        let base_rgba = render_onboarding_rgba(&state, ThemeMode::Light);
+        assert_eq!(base_rgba.len(), (WINDOW_WIDTH * WINDOW_HEIGHT * 4) as usize);
+
+        let (w, h, scaled_rgba) = render_onboarding_rgba_scaled(&state, ThemeMode::Light, 1.25);
+        assert_eq!(
+            (w, h),
+            (
+                (WINDOW_WIDTH as f32 * 1.25).round() as u32,
+                (WINDOW_HEIGHT as f32 * 1.25).round() as u32
+            )
+        );
+        assert_eq!(scaled_rgba.len(), (w * h * 4) as usize);
+
+        // Layout targets stay strictly in logical 720x700 DIPs.
+        let scene = layout_onboarding(&state, ThemeMode::Light);
+        assert!(!scene.targets.is_empty());
+        for t in &scene.targets {
+            assert!(t.rect.x >= 0.0 && t.rect.x + t.rect.w <= WINDOW_WIDTH as f32 + 1.0);
+            assert!(t.rect.y >= 0.0 && t.rect.y + t.rect.h <= WINDOW_HEIGHT as f32 + 1.0);
+        }
+    }
+
+    #[test]
+    fn onboarding_cjk_measurement_and_wrapping_avoid_leading_closing_punct() {
+        assert!(is_cjk_wide('汉'));
+        assert!(is_cjk_wide('カ'));
+        assert!(is_cjk_wide('한'));
+        assert!(is_cjk_wide('。'));
+        assert!(!is_cjk_wide('Z'));
+
+        let w = measure_text("你好世界", 1, false);
+        assert!((w - 4.0 * 9.5).abs() < 0.01);
+
+        let text = "欢迎使用桌面助手，请先授予所需权限。";
+        let lines = wrap_text(text, 48.0, 1, false);
+        assert!(lines.len() >= 3, "expected CJK lines to wrap, got {lines:?}");
+        for line in &lines {
+            let first = line.chars().next().unwrap();
+            assert!(
+                !is_cjk_closing_punct(first),
+                "wrapped line started with closing punct: {line:?} in {lines:?}"
+            );
+        }
+        assert_eq!(lines.concat(), text);
     }
 }

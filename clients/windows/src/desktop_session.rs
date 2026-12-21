@@ -22,6 +22,7 @@ use freefall_client_core::backend::Backends;
 use freefall_client_core::disclosure;
 use freefall_client_core::fakes;
 use freefall_client_core::owner;
+use freefall_client_core::plan::Mapping;
 use freefall_client_core::privacy::{CaptureScope, TargetBinding};
 use freefall_client_core::protocol::{
     BrainEvent, Capabilities, ClientState, ClockReport, ConfirmRequest, DEFAULT_BRAIN_URL, DEFAULT_CONFIRM_WAIT_CAP_S,
@@ -530,7 +531,7 @@ impl ConfirmHandler for InteractiveConfirmHandler {
 struct ActiveSession {
     client: Client<WsTransport>,
     observer: Arc<Mutex<ObserverState>>,
-    cmd_lines: HashMap<String, String>,
+    cmd_lines: HashMap<String, (String, Option<u32>)>,
     waited_by_cmd: HashMap<String, f64>,
     seen_results: usize,
     last_frame: Option<Instant>,
@@ -737,6 +738,7 @@ impl Worker {
             }
         };
 
+        let _ = client.publish_live_state();
         if let Some(memory) = cfg.memory_text.as_deref()
             && !memory.trim().is_empty()
         {
@@ -867,6 +869,7 @@ impl Worker {
             let cap = sess.client.capture_once();
             let send = cap.and_then(|_| {
                 sess.last_frame = Some(Instant::now());
+                let _ = sess.client.publish_live_state();
                 sess.client
                     .send_text_append(&InputTextAppend::new(trimmed).with_replay(replay))
             });
@@ -1122,7 +1125,10 @@ impl Worker {
             Some(Ok(Some(BrainEvent::Commands(batch)))) => {
                 if let Some(s) = &mut self.session {
                     for cmd in &batch.cmds {
-                        s.cmd_lines.insert(cmd.cmd_id.clone(), cmd.line.clone());
+                        s.cmd_lines.insert(
+                            cmd.cmd_id.clone(),
+                            (cmd.line.clone(), cmd.frame_seq.or(batch.frame_seq)),
+                        );
                         if let Some(t) = cmd.target {
                             self.emitter.emit(SessionUiEvent::BuddyFlyTo {
                                 x: t.x,
@@ -1167,7 +1173,7 @@ impl Worker {
                 let r = &s.client.results[s.seen_results];
                 s.seen_results += 1;
                 had_new_results = true;
-                let line = s.cmd_lines.get(&r.cmd_id).cloned().unwrap_or_default();
+                let (line, frame_seq) = s.cmd_lines.remove(&r.cmd_id).unwrap_or_default();
                 let via = r
                     .observed
                     .as_ref()
@@ -1177,7 +1183,10 @@ impl Worker {
                     .to_string();
                 let waited_ms = s.waited_by_cmd.remove(&r.cmd_id);
                 if r.ok {
-                    new_events.extend(ui_events_for_completed_draw_line(&line));
+                    new_events.extend(ui_events_for_completed_draw_line(
+                        &line,
+                        s.client.mapping_for_seq(frame_seq),
+                    ));
                 }
                 new_events.push(SessionUiEvent::StepRecorded {
                     cmd_id: r.cmd_id.clone(),
@@ -1187,6 +1196,9 @@ impl Worker {
                     error: r.error.clone(),
                     waited_ms,
                 });
+            }
+            if had_new_results && !s.client.stopped() {
+                let _ = s.client.publish_live_state();
             }
         }
         for ev in new_events {
@@ -1257,17 +1269,11 @@ fn json_map(v: Value) -> Map<String, Value> {
 
 /// Translate a completed `x-draw` / `answer` command line into desktop UI events
 /// so Popover displays `answer "..."` cards and the overlay renders draw shapes.
-pub fn ui_events_for_completed_draw_line(line: &str) -> Vec<SessionUiEvent> {
-    let trimmed = line.trim();
-    let candidate =
-        if trimmed.len() > 4 && trimmed[..3].eq_ignore_ascii_case("ink") && trimmed.as_bytes()[3].is_ascii_whitespace()
-        {
-            trimmed[3..].trim_start()
-        } else {
-            trimmed
-        };
+pub fn ui_events_for_completed_draw_line(line: &str, mapping: Option<Mapping>) -> Vec<SessionUiEvent> {
+    use crate::draw::DrawShape;
+
     let mut out = Vec::new();
-    match crate::draw::parse_draw_line(candidate, None, None) {
+    match crate::draw::parse_draw_line(line, None, None) {
         Some(crate::draw::DrawParseOutcome::Command(crate::draw::DrawCommand::Clear)) => {
             out.push(SessionUiEvent::InkDrawn(InkDraw {
                 shape: InkShape::Clear,
@@ -1286,94 +1292,73 @@ pub fn ui_events_for_completed_draw_line(line: &str) -> Vec<SessionUiEvent> {
                 }
                 return out;
             }
-            let ttl_ms = if spec.keep { None } else { Some(4500) };
-            let ink = match spec.shape {
-                crate::draw::DrawShape::Box | crate::draw::DrawShape::Highlight if spec.nums.len() >= 4 => {
-                    Some(InkDraw {
-                        shape: InkShape::Rect,
-                        params: json_map(json!({
-                            "x": spec.nums[0],
-                            "y": spec.nums[1],
-                            "w": spec.nums[2],
-                            "h": spec.nums[3],
-                            "text": spec.text,
-                        })),
-                        color: spec.color,
-                        ttl_ms,
-                    })
+            // Draw coordinates are edges, not the pixel centres used for input.
+            let m = mapping.filter(|m| !m.frame.contains(&0)).unwrap_or(Mapping {
+                region: [0.0, 0.0, 1.0, 1.0],
+                frame: [1, 1],
+            });
+            let width = |w: i64| (w as f64 / m.frame[0] as f64) * m.region[2];
+            let height = |h: i64| (h as f64 / m.frame[1] as f64) * m.region[3];
+            let x = |fx| m.region[0] + width(fx);
+            let y = |fy| m.region[1] + height(fy);
+            let (shape, params) = match (spec.shape, spec.nums.as_slice()) {
+                (DrawShape::Box | DrawShape::Highlight | DrawShape::Ellipse, &[fx, fy, w, h]) => {
+                    let mut params = json!({
+                        "x": x(fx), "y": y(fy), "w": width(w), "h": height(h), "text": spec.text,
+                    });
+                    if spec.shape == DrawShape::Highlight {
+                        params["highlight"] = json!(true);
+                    }
+                    let shape = if spec.shape == DrawShape::Ellipse {
+                        InkShape::Circle
+                    } else {
+                        InkShape::Rect
+                    };
+                    (shape, params)
                 }
-                crate::draw::DrawShape::Circle if spec.nums.len() >= 3 => Some(InkDraw {
-                    shape: InkShape::Circle,
-                    params: json_map(json!({
-                        "cx": spec.nums[0],
-                        "cy": spec.nums[1],
-                        "r": spec.nums[2],
-                        "text": spec.text,
-                    })),
-                    color: spec.color,
-                    ttl_ms,
-                }),
-                crate::draw::DrawShape::Ellipse if spec.nums.len() >= 4 => Some(InkDraw {
-                    shape: InkShape::Circle,
-                    params: json_map(json!({
-                        "x": spec.nums[0],
-                        "y": spec.nums[1],
-                        "w": spec.nums[2],
-                        "h": spec.nums[3],
-                        "text": spec.text,
-                    })),
-                    color: spec.color,
-                    ttl_ms,
-                }),
-                crate::draw::DrawShape::Arrow if spec.nums.len() >= 4 => Some(InkDraw {
-                    shape: InkShape::Arrow,
-                    params: json_map(json!({
-                        "x": spec.nums[0],
-                        "y": spec.nums[1],
-                        "w": (spec.nums[2] - spec.nums[0]).abs().max(8),
-                        "h": (spec.nums[3] - spec.nums[1]).abs().max(8),
-                        "text": spec.text,
-                    })),
-                    color: spec.color,
-                    ttl_ms,
-                }),
-                crate::draw::DrawShape::Line if spec.nums.len() >= 4 => Some(InkDraw {
-                    shape: InkShape::Line,
-                    params: json_map(json!({
-                        "x": spec.nums[0],
-                        "y": spec.nums[1],
-                        "w": (spec.nums[2] - spec.nums[0]).abs().max(8),
-                        "h": (spec.nums[3] - spec.nums[1]).abs().max(8),
-                    })),
-                    color: spec.color,
-                    ttl_ms,
-                }),
-                crate::draw::DrawShape::Label
-                | crate::draw::DrawShape::Card
-                | crate::draw::DrawShape::Text
-                | crate::draw::DrawShape::Step
-                    if spec.nums.len() >= 2 =>
-                {
-                    let text = spec
-                        .text
-                        .or_else(|| spec.step.map(|k| format!("{k}")))
-                        .unwrap_or_default();
-                    Some(InkDraw {
-                        shape: InkShape::Text,
-                        params: json_map(json!({
-                            "x": spec.nums[0],
-                            "y": spec.nums[1],
-                            "text": text,
-                        })),
-                        color: spec.color,
-                        ttl_ms,
-                    })
+                (DrawShape::Circle, &[fx, fy, radius]) => {
+                    // Like DrawGeometry::place, scale the single radius horizontally.
+                    let (cx, cy, r) = (x(fx), y(fy), width(radius));
+                    (
+                        InkShape::Circle,
+                        json!({
+                            "x": cx - r, "y": cy - r, "w": 2.0 * r, "h": 2.0 * r,
+                            "cx": cx, "cy": cy, "r": r, "text": spec.text,
+                        }),
+                    )
                 }
-                _ => None,
+                (DrawShape::Arrow | DrawShape::Line, &[ax, ay, bx, by]) => {
+                    let (x1, y1, x2, y2) = (x(ax), y(ay), x(bx), y(by));
+                    let mut params = json!({
+                        "x1": x1, "y1": y1, "x2": x2, "y2": y2, "x": x1, "y": y1,
+                        "w": (x2 - x1).abs().max(8.0), "h": (y2 - y1).abs().max(8.0),
+                    });
+                    if spec.shape == DrawShape::Arrow {
+                        params["text"] = json!(spec.text);
+                        (InkShape::Arrow, params)
+                    } else {
+                        (InkShape::Line, params)
+                    }
+                }
+                (DrawShape::Step, &[fx, fy]) => {
+                    let text = spec.text.or_else(|| spec.step.map(|k| k.to_string()));
+                    (
+                        InkShape::Text,
+                        json!({"step": spec.step, "x": x(fx), "y": y(fy), "text": text}),
+                    )
+                }
+                (DrawShape::Label | DrawShape::Card | DrawShape::Text, &[fx, fy]) => (
+                    InkShape::Text,
+                    json!({"kind": spec.shape.as_str(), "x": x(fx), "y": y(fy), "text": spec.text}),
+                ),
+                _ => return out,
             };
-            if let Some(ink) = ink {
-                out.push(SessionUiEvent::InkDrawn(ink));
-            }
+            out.push(SessionUiEvent::InkDrawn(InkDraw {
+                shape,
+                params: json_map(params),
+                color: spec.color,
+                ttl_ms: if spec.keep { None } else { Some(4500) },
+            }));
         }
         _ => {}
     }
@@ -1443,10 +1428,97 @@ fn run_worker(cmd_rx: Receiver<SessionCommand>, emitter: EventEmitter) {
 mod draw_ui_tests {
     use super::*;
 
+    const MAPPING: Mapping = Mapping {
+        region: [-300.0, 50.0, 400.0, 300.0],
+        frame: [200, 100],
+    };
+
+    fn ink(line: &str, shape: InkShape) -> Value {
+        let events = ui_events_for_completed_draw_line(line, Some(MAPPING));
+        let [SessionUiEvent::InkDrawn(draw)] = events.as_slice() else {
+            panic!("{line}: {events:?}");
+        };
+        assert_eq!(draw.shape, shape);
+        Value::Object(draw.params.clone())
+    }
+
+    #[test]
+    fn scaled_rectangles_preserve_highlight_and_style() {
+        let events = ui_events_for_completed_draw_line(r#"ink box 10 20 30 40 "Save" color=red keep"#, Some(MAPPING));
+        assert_eq!(
+            events,
+            vec![SessionUiEvent::InkDrawn(InkDraw {
+                shape: InkShape::Rect,
+                params: json_map(json!({"x":-280.0,"y":110.0,"w":60.0,"h":120.0,"text":"Save"})),
+                color: Some("red".into()),
+                ttl_ms: None,
+            })]
+        );
+        assert_eq!(
+            ink("highlight 10 20 30 40", InkShape::Rect),
+            json!({"highlight":true,"x":-280.0,"y":110.0,"w":60.0,"h":120.0,"text":null})
+        );
+        assert_eq!(
+            ink("ellipse 10 20 30 40", InkShape::Circle),
+            json!({"x":-280.0,"y":110.0,"w":60.0,"h":120.0,"text":null})
+        );
+    }
+
+    #[test]
+    fn scaled_circle_has_center_and_bounds() {
+        assert_eq!(
+            ink(r#"circle 50 30 10 "Here""#, InkShape::Circle),
+            json!({"cx":-200.0,"cy":140.0,"r":20.0,"x":-220.0,"y":120.0,"w":40.0,"h":40.0,"text":"Here"})
+        );
+    }
+
+    #[test]
+    fn up_left_arrow_and_short_line_keep_ordered_endpoints() {
+        assert_eq!(
+            ink(r#"arrow 100 80 20 10 "Go""#, InkShape::Arrow),
+            json!({"x1":-100.0,"y1":290.0,"x2":-260.0,"y2":80.0,"x":-100.0,"y":290.0,"w":160.0,"h":210.0,"text":"Go"})
+        );
+        assert_eq!(
+            ink("line 100 80 100 79", InkShape::Line),
+            json!({"x1":-100.0,"y1":290.0,"x2":-100.0,"y2":287.0,"x":-100.0,"y":290.0,"w":8.0,"h":8.0})
+        );
+    }
+
+    #[test]
+    fn scaled_badges_and_text_retain_their_kind() {
+        assert_eq!(
+            ink(r#"step 3 10 20 "Next""#, InkShape::Text),
+            json!({"step":3,"x":-280.0,"y":110.0,"text":"Next"})
+        );
+        for kind in ["label", "card", "text"] {
+            assert_eq!(
+                ink(&format!(r#"{kind} 10 20 "Next""#), InkShape::Text),
+                json!({"kind":kind,"x":-280.0,"y":110.0,"text":"Next"})
+            );
+        }
+    }
+
+    #[test]
+    fn absent_or_zero_sized_frame_leaves_coordinates_alone() {
+        for mapping in [
+            None,
+            Some(Mapping {
+                frame: [0, 100],
+                ..MAPPING
+            }),
+        ] {
+            let events = ui_events_for_completed_draw_line("box 10 20 30 40", mapping);
+            assert!(matches!(&events[..], [SessionUiEvent::InkDrawn(d)] if
+                d.params == json_map(json!({"x":10.0,"y":20.0,"w":30.0,"h":40.0,"text":null}))));
+        }
+    }
+
     #[test]
     fn answer_command_emits_popover_answer_text() {
-        let events =
-            ui_events_for_completed_draw_line(r#"answer "The Build Code is CANOPY-26300 and the Local Port is 8765.""#);
+        let events = ui_events_for_completed_draw_line(
+            r#"answer "The Build Code is CANOPY-26300 and the Local Port is 8765.""#,
+            Some(MAPPING),
+        );
         assert_eq!(
             events,
             vec![SessionUiEvent::AnswerText {
@@ -1459,7 +1531,7 @@ mod draw_ui_tests {
     #[test]
     fn clear_and_ink_clear_emit_overlay_clear() {
         for line in ["clear", "ink clear"] {
-            let events = ui_events_for_completed_draw_line(line);
+            let events = ui_events_for_completed_draw_line(line, None);
             assert_eq!(events.len(), 1, "{line}");
             assert!(
                 matches!(&events[0], SessionUiEvent::InkDrawn(d) if d.shape == InkShape::Clear),
